@@ -28,42 +28,52 @@ class Litt(Channel):
         self._stations: list[dict] | None = None
 
     def _load(self) -> list[dict]:
-        generation, cached, current = self._snapshot_read("stations")
-        if current:
-            self._stations = cached
-            return cached
-        try:
+        def load_stations() -> list[dict]:
             d = http.get_json(API, timeout=20)
-            stations = ((d or {}).get("data") or {}).get("stations") or []
-        except Exception:
-            # Keep last-good data available for diagnostics/retry, but do not
-            # report a transport/API error as a successful empty snapshot.
-            has_newer, newer = self._snapshot_after_error("stations", generation)
-            if has_newer:
-                return newer
-            raise
-        rows = []
-        for s in stations:
-            if s.get("enabled") is False:
-                continue
-            url = s.get("stream_url") or s.get("recovery_stream_url") or ""
-            if not url:
-                continue
-            site = s.get("web_url") or ""
-            tags = s.get("tags")
-            rows.append(make_row(
-                title=s.get("name", "") or s.get("short_name", ""),
-                url=url,
-                homepage=site if site.startswith(("http://", "https://")) else "https://littlive.com/",
-                extra={"curator": s.get("curator_name"),
-                       "tags": ", ".join(str(t) for t in tags if isinstance(t, (str, int))) if isinstance(tags, list) else tags},
-                genre=s.get("genre", "") or "Other",
-                description=s.get("description", "") or "",
-                favicon=s.get("medium_logo_url") or s.get("square_logo_url") or "",
-                format="audio/mpeg",
-                listformat="url",
-            ))
-        rows = self._snapshot_publish("stations", generation, rows)
+            if not isinstance(d, dict):
+                raise ValueError("LITT Live returned an invalid station list")
+            data_obj = d.get("data")
+            if not isinstance(data_obj, dict):
+                raise ValueError("LITT Live station list is missing data")
+            stations = data_obj.get("stations")
+            if not isinstance(stations, list):
+                raise ValueError("LITT Live station list is missing stations")
+            rows = []
+            for s in stations:
+                if not isinstance(s, dict):
+                    continue
+                if s.get("enabled") is False:
+                    continue
+                url = s.get("stream_url") or s.get("recovery_stream_url") or ""
+                if not isinstance(url, str) or not url:
+                    continue
+                site = s.get("web_url")
+                homepage = site if isinstance(site, str) and site.startswith(("http://", "https://")) else "https://littlive.com/"
+                tags = s.get("tags")
+                name = s.get("name") if isinstance(s.get("name"), str) else ""
+                short_name = s.get("short_name") if isinstance(s.get("short_name"), str) else ""
+                genre = s.get("genre") if isinstance(s.get("genre"), str) and s.get("genre") else "Other"
+                desc = s.get("description") if isinstance(s.get("description"), str) else ""
+                logo = (
+                    s.get("medium_logo_url") if isinstance(s.get("medium_logo_url"), str) and s.get("medium_logo_url")
+                    else (s.get("square_logo_url") if isinstance(s.get("square_logo_url"), str) else "")
+                )
+                rows.append(make_row(
+                    title=name or short_name,
+                    url=url,
+                    homepage=homepage,
+                    extra={"curator": s.get("curator_name"),
+                           "tags": ", ".join(str(t) for t in tags if isinstance(t, (str, int)) and not isinstance(t, bool))
+                           if isinstance(tags, list) else tags},
+                    genre=genre,
+                    description=desc,
+                    favicon=logo,
+                    format="audio/mpeg",
+                    listformat="url",
+                ))
+            return rows
+
+        rows = self._snapshot_get_or_load("stations", load_stations)
         self._stations = rows
         return rows
 

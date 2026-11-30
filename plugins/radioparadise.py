@@ -46,15 +46,27 @@ class RadioParadise(Channel):
 
     def update_streams(self, category: str, search: str | None = None) -> list[dict]:
         chans = http.get_json(LIST, timeout=15)
-        chans = (chans if isinstance(chans, list) else []) + EXTRA
+        if not isinstance(chans, list):
+            raise ValueError("Radio Paradise returned an invalid channel list")
+        seen_slugs = {
+            c["slug"].strip().lower()
+            for c in chans
+            if isinstance(c, dict) and isinstance(c.get("slug"), str) and c["slug"].strip()
+        }
+        chans = list(chans) + [e for e in EXTRA if e["slug"].lower() not in seen_slugs]
         rows = []
         for c in chans:
-            slug = (c.get("slug") or "").strip()
-            ctitle = c.get("title") or slug
+            if not isinstance(c, dict):
+                continue
+            raw_slug = c.get("slug")
+            slug = raw_slug.strip() if isinstance(raw_slug, str) else ""
             if not slug:
                 continue
+            raw_title = c.get("title")
+            ctitle = raw_title if isinstance(raw_title, str) and raw_title else slug
             is_main = str(c.get("chan")) == "0"
             listeners = c.get("current_listeners") or 0  # safely normalized by the host
+            image = c.get("image") if isinstance(c.get("image"), str) else ""
             for label, mime, q in QUALITIES:
                 if slug == "serenity" and q not in SERENITY_ONLY:
                     continue
@@ -75,7 +87,7 @@ class RadioParadise(Channel):
                     listeners=listeners,
                     bitrate=int(q) if q.isdigit() else 0,
                     format=mime,
-                    favicon=c.get("image") or "",
+                    favicon=image,
                     listformat="url",
                     extra={"quality": label, "rp_channel": c.get("chan"), "kind": c.get("type")},
                 ))

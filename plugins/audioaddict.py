@@ -117,30 +117,41 @@ class AudioAddict(Channel):
     def _network_rows(self, category: str, search: str | None) -> list[dict]:
         net, domain = _BY_LABEL[category]
         data = http.get_json(API.format(net=net), timeout=20)
+        if not isinstance(data, list):
+            raise ValueError("AudioAddict returned an invalid channel list")
         rows = []
+        q = search.lower() if search else None
         for c in data:
+            if not isinstance(c, dict):
+                continue
             key = c.get("key")
-            if not key:
+            if not isinstance(key, str) or not key:
                 continue
-            if search and search.lower() not in (
-                (c.get("name", "") + " " + (c.get("description") or "")).lower()
-            ):
+            name = c.get("name") if isinstance(c.get("name"), str) else ""
+            desc = c.get("description") if isinstance(c.get("description"), str) else ""
+            if q and q not in f"{name} {desc}".lower():
                 continue
-            fav = c.get("asset_url") or ""
+            fav = c.get("asset_url") if isinstance(c.get("asset_url"), str) else ""
             if fav.startswith("//"):
                 fav = "https:" + fav
             fav = fav.replace("{?size}", "")
-            artists = ", ".join(a.get("name", "") for a in (c.get("artists") or [])[:5] if isinstance(a, dict) and a.get("name"))
+            raw_artists = c.get("artists")
+            artists = ", ".join(
+                a["name"] for a in (raw_artists[:5] if isinstance(raw_artists, list) else ())
+                if isinstance(a, dict) and isinstance(a.get("name"), str) and a["name"]
+            )
+            created = c.get("created_at") if isinstance(c.get("created_at"), str) else ""
+            updated = c.get("updated_at") if isinstance(c.get("updated_at"), str) else ""
             rows.append(make_row(
-                title=c.get("name", ""),
+                title=name,
                 url=f"{_SCHEME}{domain}/{key}",   # tokenized — the listen key is never stored here
                 genre=category,
-                description=(c.get("description") or "").strip(),
+                description=desc.strip(),
                 favicon=fav,
                 format="audio/aac",
                 listformat="url",
                 extra={"director": c.get("channel_director"), "artists": artists,
-                       "added": (c.get("created_at") or "")[:10], "updated": (c.get("updated_at") or "")[:10],
+                       "added": created[:10], "updated": updated[:10],
                        "channel_key": key},
             ))
         return rows

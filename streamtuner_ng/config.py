@@ -14,10 +14,13 @@ Deliberately Qt-free so the core stays headless-testable.
 from __future__ import annotations
 
 import copy
+import errno
 import hashlib
 import json
+import math
 import os
 import re
+import stat
 import tempfile
 import threading
 import time
@@ -31,15 +34,77 @@ from .security import (
     is_secret_key, redact_text, scrub_data, station_rows, tokenized_url, valid_id,
 )
 
+_ENCODE_STR = json.encoder.encode_basestring
+_COMPACT_ENCODE = json.JSONEncoder(ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode
+_PLAIN_ENCODER = json.JSONEncoder(ensure_ascii=False, allow_nan=False)
+_INDENT2_ENCODER = json.JSONEncoder(indent=2, ensure_ascii=False, allow_nan=False)
+_CACHE_DIGEST_RE = re.compile(r"[a-f0-9]{16}")
+_WIN_RETRY_DELAYS = (0.01, 0.02, 0.04, 0.08, 0.12)
+_DICT_STORES = frozenset(("settings", "bookmarks", "local", "secrets", "song_history"))
+
+
+class _OversizedStoreError(Exception):
+    """Raised internally when a store file grows past the size limit during read."""
+
 
 def _invalid_constant(value):
     raise ValueError("Non-finite JSON number is not allowed")
 
 
+def _replace_file(src: str | Path, dst: Path) -> None:
+    """Atomically replace ``dst`` with ``src``, retrying transient Windows sharing locks."""
+    for delay in (*_WIN_RETRY_DELAYS, None):
+        try:
+            os.replace(src, dst)
+            return
+        except OSError as exc:
+            winerror = getattr(exc, "winerror", None)
+            retryable = winerror in (5, 32, 33) or (os.name == "nt" and isinstance(exc, PermissionError))
+            if not retryable or delay is None:
+                raise
+            time.sleep(delay)
+
+
+def _format_indent2_dict(data: dict, pad: str) -> str:
+    """Fast pretty-JSON (indent=2) dict formatter, byte-identical to ``json.dumps``."""
+    if not data:
+        return "{}"
+    if len(pad) >= 40:
+        return _INDENT2_ENCODER.encode(data).replace("\n", "\n" + pad)
+    inner_pad = pad + "  "
+    parts = []
+    for key, value in data.items():
+        if type(key) is not str:
+            return _INDENT2_ENCODER.encode(data).replace("\n", "\n" + pad)
+        vtype = type(value)
+        if vtype is str:
+            rendered = _ENCODE_STR(value)
+        elif vtype is int:
+            rendered = str(value)
+        elif vtype is bool:
+            rendered = "true" if value else "false"
+        elif value is None:
+            rendered = "null"
+        elif vtype is float:
+            if not math.isfinite(value):
+                raise ValueError("Out of range float values are not JSON compliant")
+            rendered = repr(value)
+        elif vtype is dict:
+            rendered = _format_indent2_dict(value, inner_pad)
+        else:
+            rendered = _INDENT2_ENCODER.encode(value).replace("\n", "\n" + inner_pad)
+        parts.append(f"{inner_pad}{_ENCODE_STR(key)}: {rendered}")
+    return "{\n" + ",\n".join(parts) + f"\n{pad}}}"
+
+
 def _base_dir() -> Path:
     """XDG config dir on Linux/mac, %APPDATA% on Windows, with sane fallbacks."""
-    env = os.environ.get("XDG_CONFIG_HOME") or os.environ.get("APPDATA")
-    base = Path(env) if env else Path.home() / ".config"
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    if xdg and Path(xdg).is_absolute():
+        base = Path(xdg)
+    else:
+        appdata = os.environ.get("APPDATA")
+        base = Path(appdata) if appdata and Path(appdata).is_absolute() else Path.home() / ".config"
     return base / APP_ID
 
 
@@ -69,6 +134,7 @@ class Config:
         self._write_sequence = 0
         self._write_active = False
         self._write_thread: threading.Thread | None = None
+        self._last_saved_settings: dict[str, Any] | None = None
         self.cache_dir = self.dir / "cache"
         self.icon_dir = self.dir / "icons"
         for d in (self.dir, self.cache_dir, self.icon_dir):
@@ -78,23 +144,67 @@ class Config:
         self._remove_stale_temp_files()
         loaded = self.load("settings")
         self.settings: dict[str, Any] = loaded if isinstance(loaded, dict) else {}
+        if isinstance(loaded, dict):
+            self._last_saved_settings = copy.deepcopy(self.settings)
         from .secrets import SecretStore
         self.secrets = SecretStore(self)
-        self._declared_secrets = set(self.secrets.values) | self.secrets.keyring_keys
+        with self.secrets._state_lock:
+            self._declared_secrets = set(self.secrets.values) | set(self.secrets.keyring_keys)
         migrated = False
         for key, value in list(self.settings.items()):
             if is_secret_key(key) and isinstance(value, str):
-                self.secrets.set(key, value)
+                if not valid_id(key):
+                    del self.settings[key]
+                    migrated = True
+                    continue
+                if self.secrets.contains(key):
+                    del self.settings[key]
+                    migrated = True
+                    continue
+                try:
+                    self.secrets.set(key, value)
+                except (OSError, ValueError):
+                    continue
                 del self.settings[key]
                 migrated = True
         if migrated:
-            self.save_settings()
+            self._last_saved_settings = None
+            try:
+                self.save_settings()
+            except (OSError, ValueError):
+                pass
 
     # ---- generic JSON load/save (atomic write: temp + replace) ----
     def _path(self, name: str) -> Path:
         if not valid_id(name):
             raise ValueError("Invalid data file name")
         return self.dir / f"{name}.json"
+
+    def _protect_file(self, path: Path, message: str, *, failed_name: str | None = None) -> None:
+        with self._write_condition:
+            self._protected_files.add(path)
+        self._record_write_error(message, failed_name=failed_name)
+
+    def _mark_invalid_file(self, path: Path) -> None:
+        with self._write_condition:
+            self._invalid_files.add(path)
+
+    def _read_store_text(self, p: Path) -> str:
+        delays = (0.025, 0.025, 0.025) if os.name == "nt" else ()
+        for attempt in range(len(delays) + 1):
+            try:
+                with p.open("rb") as f:
+                    raw = f.read(self._store_max_bytes + 1)
+                break
+            except OSError as exc:
+                winerror = getattr(exc, "winerror", None)
+                retryable = winerror in (5, 32, 33) or (os.name == "nt" and isinstance(exc, PermissionError))
+                if not retryable or attempt >= len(delays):
+                    raise
+                time.sleep(delays[attempt])
+        if len(raw) > self._store_max_bytes:
+            raise _OversizedStoreError()
+        return raw.decode("utf-8")
 
     def load(self, name: str) -> Any:
         p = self._path(name)
@@ -112,54 +222,104 @@ class Config:
                         value[key] = list(item)
             return value
         try:
-            if p.is_symlink():
+            try:
+                st = os.lstat(p)
+            except FileNotFoundError:
                 return None
-            if p.stat().st_size > self._store_max_bytes:
-                self._protected_files.add(p)
-                self._record_write_error(
-                    f"{name}.json exceeds the supported {self._store_max_bytes}-byte store limit; "
-                    "the original file was preserved and not loaded.", failed_name=name
+            except OSError as exc:
+                if exc.errno == errno.ENOENT:
+                    return None
+                self._protect_file(
+                    p,
+                    f"{name}.json could not be read ({type(exc).__name__}: {exc}); "
+                    "the original file was preserved and not loaded.",
+                    failed_name=name,
                 )
                 return None
-            with p.open(encoding="utf-8") as f:
-                value = json.load(f, parse_constant=_invalid_constant)
-            if name in ("settings", "bookmarks", "local", "secrets") and not isinstance(value, dict):
-                self._invalid_files.add(p)
+            if stat.S_ISLNK(st.st_mode):
+                self._protect_file(
+                    p,
+                    f"{name}.json is a symbolic link; it was preserved and not loaded.",
+                    failed_name=name,
+                )
+                return None
+            if stat.S_ISDIR(st.st_mode):
+                return None
+            if not stat.S_ISREG(st.st_mode):
+                self._protect_file(
+                    p,
+                    f"{name}.json is not a regular file; it was preserved and not loaded.",
+                    failed_name=name,
+                )
+                return None
+            if st.st_size > self._store_max_bytes:
+                self._protect_file(
+                    p,
+                    f"{name}.json exceeds the supported {self._store_max_bytes}-byte store limit; "
+                    "the original file was preserved and not loaded.",
+                    failed_name=name,
+                )
+                return None
+            text = self._read_store_text(p)
+            value = json.loads(text, parse_constant=_invalid_constant)
+            if name in _DICT_STORES and not isinstance(value, dict):
+                self._mark_invalid_file(p)
                 return None
             if name in ("bookmarks", "local"):
                 row_keys = ("favourite", "history") if name == "bookmarks" else ("stations",)
                 if any(key in value and not isinstance(value[key], list) for key in row_keys):
-                    self._protected_files.add(p)
-                    self._record_write_error(
+                    self._protect_file(
+                        p,
                         f"{name}.json has an invalid saved-list format; "
-                        "the original file was preserved and not loaded.", failed_name=name
+                        "the original file was preserved and not loaded.",
+                        failed_name=name,
                     )
                     return None
                 rows = tuple(value.get(key, []) for key in row_keys)
                 if any(isinstance(group, list) and len(group) > MAX_ROWS for group in rows):
-                    self._protected_files.add(p)
-                    self._record_write_error(
+                    self._protect_file(
+                        p,
                         f"{name}.json contains more than {MAX_ROWS:,} rows in a saved list; "
-                        "the original file was preserved and not loaded.", failed_name=name
+                        "the original file was preserved and not loaded.",
+                        failed_name=name,
                     )
                     return None
-            if name in ("bookmarks", "local"):
+            if name in ("bookmarks", "local") and "prem" in text.lower():
                 value, changed = self._migrate_legacy_urls(value)
                 if changed:
                     try:
                         self.save(name, value)
                     except (OSError, ValueError) as exc:
-                        self._protected_files.add(p)
-                        self._record_write_error(
+                        self._protect_file(
+                            p,
                             f"{name}.json migration failed; the original file was preserved: "
-                            f"{type(exc).__name__}: {exc}", failed_name=name
+                            f"{type(exc).__name__}: {exc}",
+                            failed_name=name,
                         )
                         return None
             return value
-        except (ValueError, RecursionError, UnicodeError):
-            self._invalid_files.add(p)
+        except _OversizedStoreError:
+            self._protect_file(
+                p,
+                f"{name}.json exceeds the supported {self._store_max_bytes}-byte store limit; "
+                "the original file was preserved and not loaded.",
+                failed_name=name,
+            )
             return None
-        except OSError:
+        except (ValueError, RecursionError, UnicodeError):
+            self._mark_invalid_file(p)
+            return None
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            if exc.errno == errno.ENOENT:
+                return None
+            self._protect_file(
+                p,
+                f"{name}.json could not be read ({type(exc).__name__}: {exc}); "
+                "the original file was preserved and not loaded.",
+                failed_name=name,
+            )
             return None
 
     @staticmethod
@@ -187,9 +347,14 @@ class Config:
             return out, changed
         return value, False
 
+    def _redaction_values(self, *, load_keyring: bool = False) -> tuple[str, ...]:
+        store = getattr(self, "secrets", None)
+        if store is None:
+            return ()
+        return store.redaction_values(load_keyring=load_keyring)
+
     def _record_write_error(self, message: str, *, failed_name: str | None = None) -> None:
-        secret_cache = getattr(getattr(self, "secrets", None), "_cache", {})
-        secrets = tuple(secret_cache.copy().values())
+        secrets = self._redaction_values()
         message = redact_text(message, secrets)
         with self._write_condition:
             message = message[:2048]
@@ -215,23 +380,55 @@ class Config:
 
     @classmethod
     def _json_chunks(cls, data: Any, indent: int | None):
-        """The JSON text of ``data`` in pieces. A saved list is written a few hundred rows at a time through the
-        encoder's fast (compiled) path: the step-by-step encoder takes about twice as long for 50,000 rows."""
-        if indent is not None or not isinstance(data, dict):
+        """The JSON text of ``data`` in pieces. A saved list is written a few hundred rows at a time through
+        compiled string encoding so 50,000+ rows serialize in bounded batches."""
+        if not isinstance(data, dict) or (indent is not None and indent != 2):
             yield from json.JSONEncoder(indent=indent, ensure_ascii=False, allow_nan=False).iterencode(data)
             return
-        encoder = json.JSONEncoder(ensure_ascii=False, allow_nan=False)
+        if indent == 2:
+            if not all(type(k) is str for k in data):
+                yield from _INDENT2_ENCODER.iterencode(data)
+                return
+            if not data:
+                yield "{}"
+                return
+            yield "{\n"
+            for number, (key, value) in enumerate(data.items()):
+                prefix = ",\n  " if number else "  "
+                key_json = _ENCODE_STR(key)
+                if isinstance(value, (list, tuple)) and len(value) > cls._CHUNK_ROWS:
+                    yield prefix + key_json + ": [\n"
+                    for start in range(0, len(value), cls._CHUNK_ROWS):
+                        chunk_items = value[start:start + cls._CHUNK_ROWS]
+                        rendered = [
+                            _format_indent2_dict(item, "    ") if type(item) is dict
+                            else _INDENT2_ENCODER.encode(item).replace("\n", "\n    ")
+                            for item in chunk_items
+                        ]
+                        yield (",\n    " if start else "    ") + ",\n    ".join(rendered)
+                    yield "\n  ]"
+                else:
+                    val_text = (
+                        _format_indent2_dict(value, "  ") if type(value) is dict
+                        else _INDENT2_ENCODER.encode(value).replace("\n", "\n  ")
+                    )
+                    yield prefix + key_json + ": " + val_text
+            yield "\n}"
+            return
+        if not data:
+            yield "{}"
+            return
         yield "{"
         for number, (key, value) in enumerate(data.items()):
-            yield ("," if number else "") + encoder.encode(str(key)) + ":"
-            if isinstance(value, list) and len(value) > cls._CHUNK_ROWS:
+            yield ("," if number else "") + _PLAIN_ENCODER.encode(str(key)) + ":"
+            if isinstance(value, (list, tuple)) and len(value) > cls._CHUNK_ROWS:
                 yield "["
                 for start in range(0, len(value), cls._CHUNK_ROWS):
-                    piece = encoder.encode(value[start:start + cls._CHUNK_ROWS])
+                    piece = _PLAIN_ENCODER.encode(value[start:start + cls._CHUNK_ROWS])
                     yield ("," if start else "") + piece[1:-1]
                 yield "]"
             else:
-                yield encoder.encode(value)
+                yield _PLAIN_ENCODER.encode(value)
         yield "}"
 
     def _write_json(self, p: Path, data: Any, indent: int | None = None,
@@ -243,29 +440,51 @@ class Config:
         fd, tmp = tempfile.mkstemp(dir=p.parent, suffix=".tmp")
         written = 0
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
+            try:
+                f = os.fdopen(fd, "wb")
+            except Exception:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                raise
+            with f:
                 for chunk in self._json_chunks(data, indent):
-                    written += len(chunk.encode("utf-8"))
+                    encoded = chunk.encode("utf-8")
+                    written += len(encoded)
                     if written > limit:
                         raise ValueError(f"JSON file exceeds the supported {limit}-byte limit")
-                    f.write(chunk)
+                    f.write(encoded)
                 f.flush()
                 if sync:
                     os.fsync(f.fileno())
+            if os.name == "nt" and p.name == "secrets.json" and isinstance(data, dict) and data.get("values"):
+                from .secrets import restrict_windows_owner_only
+                restrict_windows_owner_only(Path(tmp))
             with self._write_lock:
+                with self._write_condition:
+                    protected = p in self._protected_files
+                    invalid = p in self._invalid_files
                 if p.is_symlink():
                     raise OSError("Refusing to overwrite a symlinked data file")
-                if p in self._protected_files:
+                if protected:
                     raise OSError("Refusing to overwrite an unreadable preserved data file")
-                if p in self._invalid_files and p.exists():
+                if invalid and p.exists():
                     backup = p.with_name(f"{p.stem}.invalid-{time.time_ns()}.json")
                     p.rename(backup)
-                    backup.chmod(0o600)
-                    self._invalid_files.discard(p)
-                os.replace(tmp, p)
+                    try:
+                        backup.chmod(0o600)
+                    except OSError:
+                        pass
+                    with self._write_condition:
+                        self._invalid_files.discard(p)
+                _replace_file(tmp, p)
         finally:
-            if os.path.exists(tmp):
-                os.unlink(tmp)
+            try:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+            except OSError:
+                pass
 
     def save(self, name: str, data: Any) -> bool:
         path = self._path(name)
@@ -286,12 +505,17 @@ class Config:
             try:
                 self._write_json(path, data, indent=2)
             except Exception as exc:
+                if name == "settings":
+                    with self._write_condition:
+                        self._last_saved_settings = None
                 self._record_write_error(
                     f"{name}.json save failed: {type(exc).__name__}: {exc}", failed_name=name
                 )
                 raise
             with self._write_condition:
                 self._failed_writes.pop(name, None)
+                if name == "settings" and isinstance(data, dict):
+                    self._last_saved_settings = copy.deepcopy(data)
             return True
         # Detach from mutable caller-owned lists/dicts before returning. The
         # writer may coalesce this snapshot with a newer save of the same file.
@@ -372,19 +596,22 @@ class Config:
         self._enqueue_snapshot(name, snapshot)
         return True
 
+    def _enqueue_snapshot_locked(self, name: str, snapshot: Any) -> None:
+        self._write_sequence += 1
+        item = (self._write_sequence, snapshot)
+        self._pending_writes[name] = item
+        self._pending_writes.move_to_end(name)
+        self._latest_snapshots[name] = item
+        if self._write_thread is None:
+            self._write_thread = threading.Thread(
+                target=self._write_loop, name="config-writer", daemon=True
+            )
+            self._write_thread.start()
+        self._write_condition.notify_all()
+
     def _enqueue_snapshot(self, name: str, snapshot: Any) -> None:
         with self._write_condition:
-            self._write_sequence += 1
-            item = (self._write_sequence, snapshot)
-            self._pending_writes[name] = item
-            self._pending_writes.move_to_end(name)
-            self._latest_snapshots[name] = item
-            if self._write_thread is None:
-                self._write_thread = threading.Thread(
-                    target=self._write_loop, name="config-writer", daemon=True
-                )
-                self._write_thread.start()
-            self._write_condition.notify_all()
+            self._enqueue_snapshot_locked(name, snapshot)
 
     @property
     def store_max_bytes(self) -> int:
@@ -394,7 +621,7 @@ class Config:
         path = self._path(name)
         with self._write_condition:
             if path in self._protected_files:
-                message = f"{name}.json is oversized and was preserved; refusing to replace it."
+                message = f"{name}.json is preserved and unreadable; refusing to replace it."
                 self._write_errors.append(message)
                 self._failed_writes[name] = message
                 raise OSError(message)
@@ -402,8 +629,7 @@ class Config:
     @staticmethod
     def row_size_budget(row: dict) -> int:
         """Conservative pretty-JSON size for one normalized station row."""
-        compact = json.dumps(row, ensure_ascii=False, allow_nan=False,
-                             separators=(",", ":")).encode("utf-8")
+        compact = _COMPACT_ENCODE(row).encode("utf-8")
         # The station schema contains only scalar fields. 512 bytes covers
         # indentation, separators, and row placement in the supported format.
         return len(compact) + 512
@@ -441,18 +667,20 @@ class Config:
             try:
                 self._write_json(self._path(name), snapshot, indent=2)
             except Exception as exc:
-                message = f"{name}.json save failed: {type(exc).__name__}: {exc}"
+                secrets = self._redaction_values()
+                message = redact_text(f"{name}.json save failed: {type(exc).__name__}: {exc}", secrets)[:2048]
                 with self._write_condition:
-                    secret_cache = getattr(getattr(self, "secrets", None), "_cache", {})
-                    secrets = tuple(secret_cache.copy().values())
-                    message = redact_text(message, secrets)[:2048]
                     self._write_errors.append(message)
                     self._failed_writes[name] = message
+                    if name == "settings":
+                        self._last_saved_settings = None
             else:
                 with self._write_condition:
                     if self._latest_snapshots.get(name, (None,))[0] == sequence:
                         self._latest_snapshots.pop(name, None)
                     self._failed_writes.pop(name, None)
+                    if name == "settings" and isinstance(snapshot, dict):
+                        self._last_saved_settings = snapshot
             finally:
                 with self._write_condition:
                     self._write_active = False
@@ -519,7 +747,41 @@ class Config:
             return copy.deepcopy(self.settings)
 
     def save_settings(self) -> None:
-        self.save("settings", self.settings_snapshot())
+        path = self._path("settings")
+        with self._write_lock:
+            with self._write_condition:
+                if path in self._protected_files:
+                    message = "settings.json is unreadable and was preserved; refusing to replace it."
+                    self._write_errors.append(message)
+                    self._failed_writes["settings"] = message
+                    raise OSError(message)
+                unchanged = (
+                    path not in self._invalid_files
+                    and "settings" not in self._pending_writes
+                    and "settings" not in self._failed_writes
+                    and "settings" not in self._latest_snapshots
+                    and self._last_saved_settings is not None
+                    and self._last_saved_settings == self.settings
+                )
+                if unchanged:
+                    return
+            snapshot = copy.deepcopy(self.settings)
+            with self._write_condition:
+                if self._async_writes:
+                    self._enqueue_snapshot_locked("settings", snapshot)
+                    return
+            try:
+                self._write_json(path, snapshot, indent=2)
+            except Exception as exc:
+                with self._write_condition:
+                    self._last_saved_settings = None
+                self._record_write_error(
+                    f"settings.json save failed: {type(exc).__name__}: {exc}", failed_name="settings"
+                )
+                raise
+            with self._write_condition:
+                self._failed_writes.pop("settings", None)
+                self._last_saved_settings = snapshot
 
     # ---- per-(channel, category) station-list cache on disk (so relaunch is instant) ----
     def _cache_path(self, cid: str, cat: str) -> Path:
@@ -529,28 +791,40 @@ class Config:
         return self.cache_dir / f"{cid}__{key}.json"
 
     @staticmethod
-    def _cache_rows(cat: str, rows):
+    def _cache_rows(cat: str, rows, *, local: bool = False):
         if cat == "__categories__":
             if not isinstance(rows, list):
                 return []
             return list(dict.fromkeys(item[:256] for item in rows[:MAX_ROWS]
                                       if isinstance(item, str) and item.strip()))
-        return station_rows(rows)
+        return station_rows(rows, local=local)
 
-    def _cache_files(self, cid: str | None = None) -> list[Path]:
-        files = []
+    def _cache_entries(self, cid: str | None = None) -> list[tuple[Path, os.stat_result]]:
+        entries: list[tuple[Path, os.stat_result]] = []
         try:
-            for path in self.cache_dir.glob("*.json"):
-                if path.is_symlink() or not path.is_file():
-                    continue
-                stem, sep, digest = path.stem.rpartition("__")
-                if not sep or not valid_id(stem) or not re.fullmatch(r"[a-f0-9]{16}", digest):
-                    continue
-                if cid is None or stem == cid:
-                    files.append(path)
+            with os.scandir(self.cache_dir) as it:
+                for entry in it:
+                    name = entry.name
+                    if not name.endswith(".json"):
+                        continue
+                    stem, sep, digest = name[:-5].rpartition("__")
+                    if not sep or not valid_id(stem) or not _CACHE_DIGEST_RE.fullmatch(digest):
+                        continue
+                    if cid is not None and stem != cid:
+                        continue
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if not stat.S_ISREG(st.st_mode):
+                        continue
+                    entries.append((Path(entry.path), st))
         except OSError:
             pass
-        return files
+        return entries
+
+    def _cache_files(self, cid: str | None = None) -> list[Path]:
+        return [path for path, _st in self._cache_entries(cid=cid)]
 
     def cache_index(self) -> list[tuple[str, str, float]]:
         """[(feed id, list name, age in seconds)] of every saved list, read from each file's header only
@@ -564,27 +838,27 @@ class Config:
                 cut = head.find('"rows"')
                 if cut < 0:
                     continue
-                meta = json.loads(head[:cut].rstrip().rstrip(",") + "}")
+                meta = json.loads(head[:cut].rstrip().rstrip(",") + "}", parse_constant=_invalid_constant)
+                if not isinstance(meta, dict):
+                    continue
                 cid, cat = meta.get("cid"), meta.get("cat")
+                ts = meta.get("ts", 0)
+                if not (isinstance(ts, (int, float)) and not isinstance(ts, bool) and math.isfinite(ts)):
+                    continue
                 if isinstance(cid, str) and isinstance(cat, str) and valid_id(cid) and cid == path.stem.rpartition("__")[0]:
-                    found.append((cid, cat, max(0.0, now - float(meta.get("ts", 0)))))
+                    found.append((cid, cat, max(0.0, now - float(ts))))
             except (OSError, ValueError, TypeError):
                 continue
         return found
 
     def _trim_cache_disk(self, protect: Path | None = None) -> None:
         """Bound only files matching this app's generated channel-cache names."""
-        files = self._cache_files()
         sized = []
         total = 0
-        for path in files:
-            try:
-                size = path.stat().st_size
-                modified = path.stat().st_mtime_ns
-            except OSError:
-                continue
+        for path, st in self._cache_entries():
+            size = st.st_size
             total += size
-            sized.append((modified, path, size))
+            sized.append((st.st_mtime_ns, path, size))
         count = len(sized)
         for _modified, path, size in sorted(sized):
             if total <= self._cache_disk_max_bytes and count <= self._cache_max_files:
@@ -598,13 +872,13 @@ class Config:
             except OSError as exc:
                 self._record_write_error(f"Cache cleanup failed: {type(exc).__name__}: {exc}")
 
-    def cache_save(self, cid: str, cat: str, rows: list, trusted: bool = False) -> bool:
+    def cache_save(self, cid: str, cat: str, rows: list, trusted: bool = False, *, local: bool = False) -> bool:
         """Write one list to the disk cache. ``trusted`` rows already went through the plugin host's checks, so
         they are not checked a second time (that was half of a big list's save time). A cache file is rebuilt
         from the network if it is ever damaged, so it is not forced to disk with fsync."""
         try:
             path = self._cache_path(cid, cat)
-            rows = list(rows) if trusted and cat != "__categories__" and isinstance(rows, list) else self._cache_rows(cat, rows)
+            rows = list(rows) if trusted and cat != "__categories__" and isinstance(rows, list) else self._cache_rows(cat, rows, local=local)
             self._write_json(path,
                              {"cid": cid, "cat": cat, "ts": time.time(), "rows": rows},
                              max_bytes=self._cache_max_bytes, sync=False)
@@ -614,11 +888,12 @@ class Config:
             self._record_write_error(f"Cache save for {cid} failed: {type(exc).__name__}: {exc}")
             return False
 
-    def cache_load(self, cid: str, cat: str):
+    def cache_load(self, cid: str, cat: str, *, local: bool = False):
         """Return (rows, age_seconds) from disk, or None if missing/unreadable."""
         try:
             path = self._cache_path(cid, cat)
-            if path.is_symlink() or path.stat().st_size > self._cache_max_bytes:
+            st = os.lstat(path)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size > self._cache_max_bytes:
                 return None
             text = path.read_text(encoding="utf-8")
             d = json.loads(text, parse_constant=_invalid_constant)
@@ -628,13 +903,22 @@ class Config:
             if "prem" in text.lower():              # only an old AudioAddict address (prem<n>.<domain>) is ever rewritten
                 d, changed = self._migrate_legacy_urls(d)
             if changed:
-                self._write_json(path, d, max_bytes=self._cache_max_bytes)
-            rows = self._cache_rows(cat, d.get("rows"))
+                try:
+                    self._write_json(path, d, max_bytes=self._cache_max_bytes, sync=False)
+                except (OSError, ValueError):
+                    pass
+            rows = self._cache_rows(cat, d.get("rows"), local=local)
             # Earlier versions stored category names as station rows, losing every name.
             # Treat those empty files as cache misses so existing profiles recover.
             if cat == "__categories__" and not rows:
                 return None
-            return rows, max(0.0, time.time() - float(d.get("ts", 0)))
+            ts = d.get("ts", 0)
+            age = (
+                max(0.0, time.time() - float(ts))
+                if isinstance(ts, (int, float)) and not isinstance(ts, bool) and math.isfinite(ts)
+                else 0.0
+            )
+            return rows, age
         except (FileNotFoundError, json.JSONDecodeError, OSError, ValueError, TypeError):
             return None
 
@@ -670,44 +954,57 @@ class Config:
     @staticmethod
     def _dir_size(p: Path) -> int:
         total = 0
-        try:
-            for f in p.rglob("*"):
-                if f.is_file():
-                    try:
-                        total += f.stat().st_size
-                    except OSError:
-                        pass
-        except OSError:
-            pass
+        stack = [p]
+        while stack:
+            current = stack.pop()
+            try:
+                with os.scandir(current) as it:
+                    for entry in it:
+                        try:
+                            st = entry.stat(follow_symlinks=False)
+                        except OSError:
+                            continue
+                        if stat.S_ISLNK(st.st_mode):
+                            continue
+                        if stat.S_ISDIR(st.st_mode):
+                            stack.append(Path(entry.path))
+                        elif stat.S_ISREG(st.st_mode):
+                            total += st.st_size
+            except OSError:
+                pass
         return total
 
     def data_usage(self) -> dict:
-        """Count the profile in one traversal; safe to call from a worker."""
+        """Count the profile in one traversal without following symlinks; safe to call from a worker."""
         cache = icons = other = total = cache_files = 0
-        try:
-            for path in self.dir.rglob("*"):
-                try:
-                    if not path.is_file():
-                        continue
-                    size = path.stat().st_size
-                except OSError:
-                    continue
-                total += size
-                try:
-                    relative = path.relative_to(self.dir)
-                except ValueError:
-                    other += size
-                    continue
-                if relative.parts and relative.parts[0] == "cache":
-                    cache += size
-                    if len(relative.parts) == 2 and path.suffix == ".json":
-                        cache_files += 1
-                elif relative.parts and relative.parts[0] == "icons":
-                    icons += size
-                else:
-                    other += size
-        except OSError:
-            pass
+        stack: list[tuple[Path, str | None, int]] = [(self.dir, None, 0)]
+        while stack:
+            current, bucket, depth = stack.pop()
+            try:
+                with os.scandir(current) as it:
+                    for entry in it:
+                        try:
+                            st = entry.stat(follow_symlinks=False)
+                        except OSError:
+                            continue
+                        if stat.S_ISLNK(st.st_mode):
+                            continue
+                        entry_bucket = entry.name if depth == 0 else bucket
+                        if stat.S_ISDIR(st.st_mode):
+                            stack.append((Path(entry.path), entry_bucket, depth + 1))
+                        elif stat.S_ISREG(st.st_mode):
+                            size = st.st_size
+                            total += size
+                            if entry_bucket == "cache":
+                                cache += size
+                                if depth == 1 and entry.name.endswith(".json"):
+                                    cache_files += 1
+                            elif entry_bucket == "icons":
+                                icons += size
+                            else:
+                                other += size
+            except OSError:
+                pass
         return {"cache": cache, "icons": icons, "other": other,
                 "total": total, "cache_files": cache_files}
 
@@ -756,7 +1053,7 @@ class Config:
         # loading profile files or scrubbing/serializing the export.
         with self._write_lock:
             settings = copy.deepcopy(self.settings)
-        secret_values = tuple(self.secrets._cache.copy().values())
+        secret_values = self._redaction_values(load_keyring=True)
         bookmarks = self.load("bookmarks")
         local = self.load("local")
         return scrub_data({"app": "streamtuner-ng", "version": __version__, "exported": int(time.time()),
@@ -764,8 +1061,7 @@ class Config:
                            "local": local}, secrets=secret_values)
 
     def redact(self, text: object) -> str:
-        secrets = tuple(self.secrets._cache.copy().values())
-        return redact_text(text, secrets)
+        return redact_text(text, self._redaction_values())
 
     def import_settings(self, settings: object) -> None:
         """Import known, typed preferences; never secrets or ambient network settings."""
@@ -800,9 +1096,15 @@ class Config:
             raise ValueError("Invalid declared secret key")
         with self._write_lock:
             self._declared_secrets.add(key)
-            legacy = self.settings.pop(key, None)
+            has_key = key in self.settings
+            legacy = self.settings.get(key)
+            if has_key and not isinstance(legacy, str):
+                self.settings.pop(key, None)
         if isinstance(legacy, str):
-            self.secrets.set(key, legacy)
+            if not self.secrets.contains(key):
+                self.secrets.set(key, legacy)
+            with self._write_lock:
+                self.settings.pop(key, None)
             self.save_settings()
 
     def get(self, key: str, default: Any = None) -> Any:
@@ -811,9 +1113,12 @@ class Config:
             value = self.settings.get(key, default)
         if secret:
             return self.secrets.get(key, default)
-        if default is not None and not isinstance(value, type(default)):
-            return default
+        if default is not None:
+            if (type(default) is int and isinstance(value, bool)) or not isinstance(value, type(default)):
+                return default
         if key in ("volume", "io_threads", "wallpaper_dim", "app_font_size"):
+            if isinstance(value, bool):
+                return default
             limits = {"volume": (0, 100), "io_threads": (1, 32), "wallpaper_dim": (0, 90), "app_font_size": (8, 28)}
             lo, hi = limits[key]
             try:

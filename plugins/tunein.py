@@ -10,15 +10,31 @@ from __future__ import annotations
 
 import html
 import re
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 from ...net import http
+from ...security import valid_url
 from ..base import Channel, make_row
 from ..result import Page
 
 BASE = "http://opml.radiotime.com/"
 _FMT = {"mp3": "audio/mpeg", "aac": "audio/aac", "ogg": "audio/ogg"}
-_ATTR = re.compile(r'(\w+)="([^"]*)"')
+_OUTLINE = re.compile(r'''<outline\b(?:[^>"']|"[^"]*"|'[^']*')*>''')
+_ATTR = re.compile(r'''(\w+)\s*=\s*(?:"([^"]*)"|'([^']*)')''')
+
+
+def _parse_attrs(tag: str) -> dict[str, str]:
+    return {m.group(1): (m.group(2) if m.group(2) is not None else m.group(3)) for m in _ATTR.finditer(tag)}
+
+
+def _on_directory_host(url: str) -> bool:
+    if not isinstance(url, str) or not url:
+        return False
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return False
+    return parsed.scheme in ("http", "https") and (parsed.hostname or "").lower() == "opml.radiotime.com"
 
 
 class TuneIn(Channel):
@@ -42,11 +58,7 @@ class TuneIn(Channel):
     def invalidate_cache(self) -> None:
         super().invalidate_cache()
 
-    def update_categories(self) -> list[str]:
-        generation, cached, current = self._snapshot_read("routing")
-        if current:
-            self.catmap = cached["catmap"]
-            return list(cached["names"])
+    def _load_routing(self) -> dict:
         # broad top categories (each leads to stations) + the music genres.
         # TuneIn is hierarchical, so there's no single "All" feed; "Local Radio"
         # is the closest to a non-genre "everything near you" view.
@@ -56,16 +68,33 @@ class TuneIn(Channel):
             "Sports": BASE + "Browse.ashx?c=sports",
         }
         names = ["Local Radio", "All Music", "Talk", "Sports"]   # "All Music" is synthetic
+        seen_names = set(names)
         xml = http.get_text(BASE + "Browse.ashx?c=music")
-        for m in re.findall(r'<outline\b[^>]*type="link"[^>]*>', xml):
-            a = dict(_ATTR.findall(m))
-            text, url = html.unescape(a.get("text", "")), html.unescape(a.get("URL", ""))
-            if text and url:
+        for tag in _OUTLINE.findall(xml):
+            a = _parse_attrs(tag)
+            if a.get("type") != "link":
+                continue
+            text = html.unescape(a.get("text", "")).strip()
+            url = html.unescape(a.get("URL", "")).strip()
+            if text and url and _on_directory_host(url) and text not in seen_names and text not in catmap:
+                seen_names.add(text)
                 catmap[text] = url
                 names.append(text)
-        cached = self._snapshot_publish("routing", generation,
-                                        {"catmap": catmap, "names": list(names)})
-        self.catmap = cached["catmap"]
+        return {"catmap": catmap, "names": names}
+
+    def _ensure_catmap(self) -> dict[str, str]:
+        _generation, cached, current = self._snapshot_read("routing")
+        if current and isinstance(cached, dict):
+            return dict(cached["catmap"])
+        self.update_categories()
+        _generation, cached, current = self._snapshot_read("routing")
+        if current and isinstance(cached, dict):
+            return dict(cached["catmap"])
+        return dict(self.catmap)
+
+    def update_categories(self) -> list[str]:
+        cached = self._snapshot_get_or_load("routing", self._load_routing)
+        self.catmap = dict(cached["catmap"])
         return list(cached["names"])
 
     _SUBGENRE = re.compile(r'[?&]id=g\d')   # Browse.ashx?id=g62 = a sub-genre station list
@@ -75,7 +104,7 @@ class TuneIn(Channel):
         pagination (key=nextStations) and one level of sub-genres. `budget` is a
         1-element list capping total HTTP fetches so a click stays bounded; `pages`
         guards against re-fetching the same URL (loops)."""
-        if budget[0] <= 0 or url in pages:
+        if budget[0] <= 0 or not url or url in pages or not _on_directory_host(url):
             return
         http.check_request_context()
         pages.add(url)
@@ -87,38 +116,44 @@ class TuneIn(Channel):
         except Exception:  # one bad page contributes an explicit partial-result error
             errors.append("TuneIn directory page failed")
             return
-        for m in re.findall(r'<outline\b[^>]*type="audio"[^>]*>', xml):
-            a = dict(_ATTR.findall(m))
-            u = html.unescape(a.get("URL", ""))
-            if "Tune.ashx" not in u or u in seen:   # audio + Tune.ashx = a real station (not a show)
-                continue
-            seen.add(u)
-            fmt = (a.get("formats", "").split(",") or [""])[0]
-            rows.append(make_row(
-                title=html.unescape(a.get("text", "")),
-                url=u,
-                description=html.unescape(a.get("subtext", "")),   # subtext = slogan/show, not a song
-                playing=html.unescape(a.get("playing", "")),
-                bitrate=a.get("bitrate") or 0,  # the host safely normalizes optional numeric fields
-                format=_FMT.get(fmt, "audio/mpeg"),
-                favicon=html.unescape(a.get("image", "")),
-                listformat="tunein",
-                extra={"reliability": a.get("reliability"), "formats": a.get("formats", ""),
-                       "tunein_id": a.get("guide_id", "")},
-            ))
-        links = [dict(_ATTR.findall(m)) for m in re.findall(r'<outline\b[^>]*type="link"[^>]*>', xml)]
+        links: list[dict[str, str]] = []
+        for tag in _OUTLINE.findall(xml):
+            a = _parse_attrs(tag)
+            kind = a.get("type")
+            if kind == "audio":
+                u = html.unescape(a.get("URL", "")).strip()
+                if "Tune.ashx" not in u or u in seen:   # audio + Tune.ashx = a real station (not a show)
+                    continue
+                seen.add(u)
+                fmt = (a.get("formats", "").split(",") or [""])[0]
+                rows.append(make_row(
+                    title=html.unescape(a.get("text", "")),
+                    url=u,
+                    description=html.unescape(a.get("subtext", "")),   # subtext = slogan/show, not a song
+                    playing=html.unescape(a.get("playing", "")),
+                    bitrate=a.get("bitrate") or 0,  # the host safely normalizes optional numeric fields
+                    format=_FMT.get(fmt, "audio/mpeg"),
+                    favicon=html.unescape(a.get("image", "")),
+                    listformat="tunein",
+                    extra={"reliability": a.get("reliability"), "formats": a.get("formats", ""),
+                           "tunein_id": a.get("guide_id", "")},
+                ))
+            elif kind == "link":
+                links.append(a)
         # 1) pagination — follow the station-list "More Stations" (NOT "More Shows")
         for a in links:
             if a.get("key") == "nextStations":
-                self._crawl(html.unescape(a.get("URL", "")), seen, pages, rows, budget, errors, subgenres)
+                nxt = html.unescape(a.get("URL", "")).strip()
+                if nxt and _on_directory_host(nxt):
+                    self._crawl(nxt, seen, pages, rows, budget, errors, subgenres)
                 break
         # 2) sub-genres — one level deep, station lists only (skip show pivots, filter=p)
         if subgenres:
             for a in links:
                 if budget[0] <= 0:
                     break
-                u = html.unescape(a.get("URL", ""))
-                if "Browse.ashx" in u and self._SUBGENRE.search(u) and "filter=p" not in u:
+                u = html.unescape(a.get("URL", "")).strip()
+                if u and _on_directory_host(u) and "Browse.ashx" in u and self._SUBGENRE.search(u) and "filter=p" not in u:
                     self._crawl(u, seen, pages, rows, budget, errors, subgenres=False)
 
     def _stations(self, url: str, budget: int = 12, subgenres: bool = True) -> Page:
@@ -132,19 +167,18 @@ class TuneIn(Channel):
     def update_streams(self, category: str, search: str | None = None) -> list[dict] | Page:
         if search:
             return self._stations(BASE + "Search.ashx?query=" + quote(search), budget=4, subgenres=False)
-        _generation, _routing, current = self._snapshot_read("routing")
-        if not current:
-            self.update_categories()  # disk-cached category names do not restore URL mappings
+        catmap = self._ensure_catmap()
         if category == "All Music":
-            return self._all_music()
-        url = self.catmap.get(category) or (BASE + "Browse.ashx?c=music")
+            return self._all_music(catmap)
+        url = catmap.get(category) or (BASE + "Browse.ashx?c=music")
         return self._stations(url)
 
-    def _all_music(self) -> Page:
+    def _all_music(self, catmap: dict[str, str] | None = None) -> Page:
         """Aggregate the music genres (each crawled with a small budget) CONCURRENTLY,
         deduped by URL — the UI caches the result after the first load."""
+        source_map = self.catmap if catmap is None else catmap
         skip = {"Local Radio", "Talk", "Sports", "All Music"}
-        genres = [u for n, u in self.catmap.items() if n not in skip]
+        genres = [u for n, u in source_map.items() if n not in skip]
         seen: set[str] = set()
         rows: list[dict] = []
         errors: list[str] = []
@@ -160,10 +194,11 @@ class TuneIn(Channel):
 
     _ALL_MUSIC_PAGE_GENRES = 4
 
-    def _all_music_page(self, offset: int, cancel_event=None) -> Page:
+    def _all_music_page(self, offset: int, cancel_event=None, catmap: dict[str, str] | None = None) -> Page:
         """Fetch a small genre chunk so the first rows need not wait for all genres."""
+        source_map = self.catmap if catmap is None else catmap
         skip = {"Local Radio", "Talk", "Sports", "All Music"}
-        genres = [u for n, u in self.catmap.items() if n not in skip]
+        genres = [u for n, u in source_map.items() if n not in skip]
         start = max(0, offset)
         stop = min(len(genres), start + self._ALL_MUSIC_PAGE_GENRES)
         batch = genres[start:stop]
@@ -187,21 +222,23 @@ class TuneIn(Channel):
                             limit: int | None = None, search: str | None = None) -> Page | list[dict]:
         if search:
             return self._stations(BASE + "Search.ashx?query=" + quote(search), budget=4, subgenres=False)
-        _generation, _routing, current = self._snapshot_read("routing")
-        if not current:
-            self.update_categories()
+        catmap = self._ensure_catmap()
         if category == "All Music":
-            return self._all_music_page(offset)
+            return self._all_music_page(offset, catmap=catmap)
         if offset:
             return Page([], has_more=False)
-        return self.update_streams(category, search)
+        url = catmap.get(category) or (BASE + "Browse.ashx?c=music")
+        return self._stations(url)
 
     def resolve_url(self, row: dict) -> dict:
-        """Tune.ashx returns a text list of stream URLs; take the first http(s) one."""
-        text = http.get_text(row["url"])
+        """Tune.ashx returns a text list of stream URLs; take the first valid http(s) one."""
+        url = row.get("url", "")
+        if not isinstance(url, str) or "Tune.ashx" not in url or not _on_directory_host(url):
+            return row
+        text = http.get_text(url, max_bytes=64 << 10)
         for line in text.splitlines():
             line = line.strip()
-            if line.startswith("http"):
+            if line.startswith(("http://", "https://")) and valid_url(line, web=True):
                 resolved = dict(row)
                 resolved["url"] = line
                 return resolved

@@ -19,6 +19,15 @@ from .result import Page
 
 _SNAPSHOT_INIT_LOCK = threading.Lock()
 
+
+class _SnapshotFlight:
+    __slots__ = ("done", "value", "error")
+
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.value: Any = None
+        self.error: BaseException | None = None
+
 # Plugin API revision. Bump it (and note it in PLUGINS.md and the release notes) whenever
 # the plugin-facing contract changes: Channel attributes, row fields, accepted URL schemes.
 PLUGIN_API = 4   # 4: up to 16 `extra_columns`, `extra_columns_hidden`, `row_fields`; 3: declared `extra_columns` + row `extra`;
@@ -106,10 +115,11 @@ class Channel:
             return
         with _SNAPSHOT_INIT_LOCK:
             if not hasattr(self, "_snapshot_lock"):
-                self._snapshot_lock = threading.RLock()
                 self._snapshot_generation = 0
                 self._snapshot_values = {}
                 self._snapshot_versions = {}
+                self._snapshot_inflight = {}
+                self._snapshot_lock = threading.RLock()
 
     def invalidate_cache(self) -> None:
         """Advance the snapshot generation without discarding last-good values."""
@@ -149,6 +159,60 @@ class Channel:
                     and self._snapshot_versions.get(key) == self._snapshot_generation):
                 return True, self._snapshot_values[key]
             return False, None
+
+    def _snapshot_get_or_load(self, key: str, loader):
+        """Return the current snapshot for ``key`` or coalesce concurrent loads."""
+        from ..net import http
+
+        self._ensure_snapshot_state()
+        while True:
+            http.check_request_context()
+            with self._snapshot_lock:
+                generation = self._snapshot_generation
+                if self._snapshot_versions.get(key) == generation and key in self._snapshot_values:
+                    return self._snapshot_values[key]
+                inflight = getattr(self, "_snapshot_inflight", None)
+                if inflight is None:
+                    inflight = self._snapshot_inflight = {}
+                flight_key = (key, generation)
+                flight = inflight.get(flight_key)
+                if flight is None:
+                    flight = _SnapshotFlight()
+                    inflight[flight_key] = flight
+                    leader = True
+                else:
+                    leader = False
+            if leader:
+                try:
+                    value = loader()
+                    result = self._snapshot_publish(key, generation, value)
+                    flight.value = result
+                    return result
+                except BaseException as exc:
+                    if not isinstance(exc, (http.RequestCancelled, http.RequestDeadlineExceeded)):
+                        has_newer, newer = self._snapshot_after_error(key, generation)
+                        if has_newer:
+                            flight.value = newer
+                            return newer
+                    flight.error = exc
+                    raise
+                finally:
+                    with self._snapshot_lock:
+                        if inflight.get(flight_key) is flight:
+                            del inflight[flight_key]
+                    flight.done.set()
+            while not flight.done.is_set():
+                http.check_request_context()
+                flight.done.wait(0.05)
+            http.check_request_context()
+            if flight.error is None:
+                return flight.value
+            if isinstance(flight.error, (http.RequestCancelled, http.RequestDeadlineExceeded)):
+                continue
+            has_newer, newer = self._snapshot_after_error(key, generation)
+            if has_newer:
+                return newer
+            raise flight.error
 
     def refresh_categories(self) -> list[str]:
         self.invalidate_cache()

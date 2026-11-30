@@ -51,7 +51,8 @@ class Live365(Channel):
         xml = http.get_text(SITEMAP, headers=_BROWSER, timeout=25)
         seen: set[str] = set()
         rows: list[dict] = []
-        for loc in _LOC_RE.findall(xml):
+        for loc_match in _LOC_RE.finditer(xml):
+            loc = loc_match.group(1)
             m = _STATION_RE.search(loc)
             if not m:
                 continue
@@ -59,7 +60,7 @@ class Live365(Channel):
             if url in seen:
                 continue
             seen.add(url)
-            name = re.sub(r"\s+", " ", m.group(1).replace("-", " ")).strip()
+            name = " ".join(m.group(1).replace("-", " ").split())
             rows.append(make_row(
                 title=name or m.group(2),
                 url=url,                         # a direct stream — mpv plays it as-is
@@ -86,22 +87,29 @@ class Live365(Channel):
         http.check_request_context()
         url = STREAM + sid
         try:
-            r = http.session.get(url, headers={**_BROWSER, "Icy-MetaData": "1"}, timeout=4, stream=True)
-            h = r.headers
-            r.close()
+            with http.session.get(url, headers={**_BROWSER, "Icy-MetaData": "1"}, timeout=4, stream=True) as r:
+                if r.status_code >= 400:
+                    return None
+                h = r.headers
+                icy_br = h.get("icy-br") or ""
+                icy_name = h.get("icy-name") or sid
+                icy_genre = h.get("icy-genre", "") or ""
+                icy_url = h.get("icy-url", "") or ""
+                icy_desc = h.get("icy-description", "") or ""
+                content_type = h.get("content-type", "audio/mpeg") or "audio/mpeg"
         except (http.RequestCancelled, http.RequestDeadlineExceeded):
             raise
         except Exception:  # noqa: BLE001 — a dead / blocked stream is just skipped
             return None
-        br = (h.get("icy-br") or "").split(",")[0].strip()
+        br = icy_br.split(",")[0].strip()
         return make_row(
-            title=h.get("icy-name") or sid,
+            title=icy_name,
             url=url,
-            genre=h.get("icy-genre", "") or "",
-            homepage=h.get("icy-url", "") or "",
-            description=h.get("icy-description", "") or "",
-            bitrate=int(br) if br.isdigit() else 0,
-            format=h.get("content-type", "audio/mpeg") or "audio/mpeg",
+            genre=icy_genre,
+            homepage=icy_url,
+            description=icy_desc,
+            bitrate=int(br) if br.isascii() and br.isdigit() else 0,
+            format=content_type,
             listformat="url",
             extra={"live365_id": sid},
         )

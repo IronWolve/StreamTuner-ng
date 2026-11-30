@@ -20,6 +20,12 @@ CHANNELS = [
 ]
 
 
+_LEGACY_URLS = {
+    f"https://stream.nightride.fm/{mount}.m4a": STREAM.format(mount)
+    for mount, _name, _genre in CHANNELS
+}
+
+
 class Nightride(Channel):
     id = "nightride"
     title = "Nightride.FM"
@@ -32,9 +38,8 @@ class Nightride(Channel):
 
     def resolve_url(self, row: dict) -> dict:
         # Existing favorites and disk caches can still contain the retired AAC mounts.
-        old = {f"https://stream.nightride.fm/{mount}.m4a": STREAM.format(mount)
-               for mount, _name, _genre in CHANNELS}
-        return {**row, "url": old.get(row.get("url"), row.get("url", ""))}
+        url = row.get("url", "")
+        return {**row, "url": _LEGACY_URLS.get(url, url)}
 
     def update_categories(self) -> list[str]:
         return ["Channels"]

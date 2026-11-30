@@ -10,7 +10,6 @@ directly. If that endpoint ever changes, the airlock just shows the channel red.
 
 from __future__ import annotations
 
-import time
 import re
 from urllib.parse import unquote
 
@@ -71,21 +70,18 @@ class Shoutcast(Channel):
     def _genre_state(self) -> dict:
         """The directory's full ~313-genre list (scraped from /Genre); falls back to the
         seeded primaries if the page can't be read. Cached on the instance."""
-        generation, cached, current = self._snapshot_read("genre_state")
-        if current:
-            self._genres = cached["genres"]
-            self._genre_errors = cached["errors"]
-            return cached
-        try:
-            page = http.get_text(GENRE_PAGE, headers=_HEADERS, timeout=15)
-            names = sorted({unquote(g) for g in _GENRE_RE.findall(page)})
-            state = {"genres": names or list(GENRES),
-                     "errors": () if names else ("Shoutcast genre list was empty; using primary genres",)}
-        except (http.RequestCancelled, http.RequestDeadlineExceeded):
-            raise
-        except Exception:  # a primary list remains useful, with a degraded marker
-            state = {"genres": list(GENRES), "errors": ("Shoutcast genre list request failed",)}
-        state = self._snapshot_publish("genre_state", generation, state)
+        def load_genres() -> dict:
+            try:
+                page = http.get_text(GENRE_PAGE, headers=_HEADERS, timeout=15)
+                names = sorted({unquote(g) for g in _GENRE_RE.findall(page)})
+                return {"genres": names or list(GENRES),
+                        "errors": () if names else ("Shoutcast genre list was empty; using primary genres",)}
+            except (http.RequestCancelled, http.RequestDeadlineExceeded):
+                raise
+            except Exception:  # a primary list remains useful, with a degraded marker
+                return {"genres": list(GENRES), "errors": ("Shoutcast genre list request failed",)}
+
+        state = self._snapshot_get_or_load("genre_state", load_genres)
         self._genres = state["genres"]
         self._genre_errors = state["errors"]
         return state
@@ -102,12 +98,17 @@ class Shoutcast(Channel):
             if not isinstance(s, dict):
                 continue
             sid = s.get("ID")
-            if sid is None:
+            if sid is None or isinstance(sid, bool):
                 continue
+            sid_text = str(sid).strip()
+            if not sid_text:
+                continue
+            ice_url = s.get("IceUrl")
+            homepage = ice_url if isinstance(ice_url, str) and ice_url.startswith(("http://", "https://")) else ""
             rows.append(make_row(
                 title=s.get("Name", ""),
-                url=TUNEIN + str(sid),       # public tune-in .pls; mpv loads it directly
-                homepage=s.get("IceUrl") if str(s.get("IceUrl") or "").startswith(("http://", "https://")) else "",
+                url=TUNEIN + sid_text,       # public tune-in .pls; mpv loads it directly
+                homepage=homepage,
                 genre=s.get("Genre", ""),
                 playing=s.get("CurrentTrack", ""),
                 listeners=s.get("Listeners") or 0,   # normalized by the host, including malformed metrics
@@ -152,7 +153,7 @@ class Shoutcast(Channel):
                 except Exception:  # one second try: a single hiccup in ~300 genre requests must not void the whole list
                     if attempt == 2:
                         break
-                    time.sleep(0.3)
+                    http.sleep_with_context(0.3)
             return [], f"Shoutcast genre request failed: {g}"     # keep successful genres and surface the missing subset
 
         seen: set[str] = set()

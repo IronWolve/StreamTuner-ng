@@ -7,8 +7,11 @@ User-Agent (etiquette) via net.http.
 
 from __future__ import annotations
 
+import math
 import random
 import re
+import threading
+import time
 from urllib.parse import quote
 
 from ...net import http
@@ -19,6 +22,11 @@ from ..result import Page
 # bad/overloaded mirror (a 502 / timeout) just rolls to the next instead of erroring out.
 _SERVERS = ["de1"]  # fallback; discover the current list through the provider
 _MAX_MIRRORS_PER_CALL = 3
+_SRV_RE = re.compile(r"[a-z0-9-]+")
+_HOST_RE = re.compile(r"[a-z0-9-]+\.api\.radio-browser\.info")
+_COUNTRY_CODE_RE = re.compile(r"[A-Za-z]{2}")
+_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+_PRETTY_RE = re.compile(r"(?<=\d)[A-Z]")
 
 
 class RadioBrowser(Channel):
@@ -38,45 +46,122 @@ class RadioBrowser(Channel):
 
     def __init__(self, config=None):
         super().__init__(config)
+        self._lock = threading.Lock()
         order = list(_SERVERS)
         random.shuffle(order)                  # spread load across mirrors, per session
         pref = config.get("radiobrowser_srv") if config else None
-        if pref:
-            order = [pref] + [s for s in order if s != pref]
+        self._pref = pref if isinstance(pref, str) and _SRV_RE.fullmatch(pref) else None
+        if self._pref:
+            order = [self._pref] + [s for s in order if s != self._pref]
         self._order = order
         self._discovered = False
+        self._discovering: threading.Event | None = None
         self._good: str | None = None          # last mirror that answered -> try it first next time
+        self._countries: dict[str, str] = {}
+
+    def invalidate_cache(self) -> None:
+        super().invalidate_cache()
+        with self._lock:
+            self._good = None
+            self._countries = {}
+            if len(self._order) <= 1:
+                self._discovered = False
+
+    def _ensure_discovered(self) -> None:
+        while True:
+            http.check_request_context()
+            with self._lock:
+                if self._discovered:
+                    return
+                waiter = self._discovering
+                if waiter is None:
+                    waiter = self._discovering = threading.Event()
+                    leader = True
+                else:
+                    leader = False
+            if leader:
+                completed = False
+                try:
+                    servers = http.get_json("https://all.api.radio-browser.info/json/servers", timeout=5)
+                    if isinstance(servers, list):
+                        names = list(dict.fromkeys(
+                            record.get("name") for record in servers
+                            if isinstance(record, dict) and isinstance(record.get("name"), str)
+                        ))
+                        discovered = [
+                            name.removesuffix(".api.radio-browser.info")
+                            for name in names
+                            if _HOST_RE.fullmatch(name)
+                        ]
+                        if discovered:
+                            random.shuffle(discovered)
+                            if self._pref:
+                                discovered = [self._pref] + [s for s in discovered if s != self._pref]
+                            with self._lock:
+                                self._order = discovered
+                    completed = True
+                except (http.RequestCancelled, http.RequestDeadlineExceeded):
+                    raise
+                except Exception:
+                    completed = True  # bounded fallback when discovery is unavailable
+                finally:
+                    with self._lock:
+                        if completed:
+                            self._discovered = True
+                        if self._discovering is waiter:
+                            self._discovering = None
+                    waiter.set()
+                return
+            while not waiter.is_set():
+                http.check_request_context()
+                waiter.wait(0.05)
 
     def _get(self, endpoint: str, params: dict | None = None, timeout: float | None = None):
         """GET <mirror>/json/<endpoint> with failover: the last-good mirror first, then the rest,
         until one answers. Raises the last error only if EVERY mirror fails."""
-        timeout = timeout or http.DEFAULT_TIMEOUT
-        if not self._discovered:
-            self._discovered = True
-            try:
-                servers = http.get_json("https://all.api.radio-browser.info/json/servers", timeout=5)
-                names = list(dict.fromkeys(record.get("name", "") for record in servers if isinstance(record, dict)))
-                discovered = [name.removesuffix(".api.radio-browser.info") for name in names
-                              if re.fullmatch(r"[a-z0-9-]+\.api\.radio-browser\.info", name)]
-                if discovered:
-                    random.shuffle(discovered)
-                    self._order = discovered
-            except (http.RequestCancelled, http.RequestDeadlineExceeded):
-                raise
-            except Exception:
-                pass  # bounded fallback when discovery is unavailable
-        order = ([self._good] + [s for s in self._order if s != self._good]) if self._good else self._order
+        timeout = float(timeout or http.DEFAULT_TIMEOUT)
+        self._ensure_discovered()
+        with self._lock:
+            good = self._good
+            order = ([good] + [s for s in self._order if s != good]) if good else list(self._order)
+        candidates = order[:_MAX_MIRRORS_PER_CALL]
         last: Exception | None = None
-        for srv in order[:_MAX_MIRRORS_PER_CALL]:
+        policy, _key = http._current_context()
+        outer_deadline = policy[0] if policy is not None else None
+        for index, srv in enumerate(candidates):
             http.check_request_context()
+            attempts_left = len(candidates) - index
+            now = time.monotonic()
+            if outer_deadline is not None:
+                remaining = outer_deadline - now
+                if remaining <= 0:
+                    raise http.RequestDeadlineExceeded("Provider request deadline exceeded")
+                share = min(timeout, max(0.05, remaining / attempts_left))
+                attempt_deadline = min(outer_deadline, now + share)
+            else:
+                share = timeout
+                attempt_deadline = now + share
             try:
-                data = http.get_json(f"https://{srv}.api.radio-browser.info/json/{endpoint}",
-                                     params, timeout=timeout)
-                self._good = srv
+                with http.request_context(attempt_deadline):
+                    data = http.get_json(f"https://{srv}.api.radio-browser.info/json/{endpoint}",
+                                         params, timeout=share)
+                if not isinstance(data, list):
+                    raise ValueError("RadioBrowser mirror returned an invalid response")
+                with self._lock:
+                    self._good = srv
                 return data
-            except (http.RequestCancelled, http.RequestDeadlineExceeded):
+            except http.RequestCancelled:
                 raise
+            except http.RequestDeadlineExceeded as exc:
+                with self._lock:
+                    if self._good == srv:
+                        self._good = None
+                http.check_request_context()
+                last = exc
             except Exception as exc:  # dead/overloaded mirror -> try the next one
+                with self._lock:
+                    if self._good == srv:
+                        self._good = None
                 last = exc
         raise last if last else RuntimeError("no radio-browser mirror reachable")
 
@@ -97,25 +182,31 @@ class RadioBrowser(Channel):
     def _country_map(self, refresh: bool = False) -> dict[str, str]:
         """Category label -> ISO 3166-1 code. Rebuilt on demand: disk-cached category names do
         not restore this map, so a cached "Country: X" must be able to resolve itself."""
-        if refresh or not getattr(self, "_countries", None):
-            found: dict[str, str] = {}
-            for c in self._get("countries", {"hidebroken": "true"}):
+        with self._lock:
+            cached = self._countries if not refresh and self._countries else None
+        if cached is not None:
+            return dict(cached)
+        found: dict[str, str] = {}
+        raw = self._get("countries", {"hidebroken": "true"})
+        if isinstance(raw, list):
+            for c in raw:
                 if not isinstance(c, dict):
                     continue
                 name, code = c.get("name"), c.get("iso_3166_1")
                 count = c.get("stationcount")
                 if (isinstance(name, str) and name.strip() and isinstance(code, str)
-                        and re.fullmatch(r"[A-Za-z]{2}", code)
-                        and isinstance(count, int) and count >= self._MIN_COUNTRY_STATIONS):
+                        and _COUNTRY_CODE_RE.fullmatch(code)
+                        and isinstance(count, int) and not isinstance(count, bool)
+                        and count >= self._MIN_COUNTRY_STATIONS):
                     found[self.COUNTRY + name.strip()[:80]] = code.upper()
+        with self._lock:
             self._countries = found
-        return self._countries
+        return dict(found)
 
     @staticmethod
     def _pretty(tag: str) -> str:
         """Title-case a tag for the category list without turning "80s" into "80S"."""
-        import re
-        return re.sub(r"(?<=\d)[A-Z]", lambda m: m.group(0).lower(), str(tag).title())
+        return _PRETTY_RE.sub(lambda m: m.group(0).lower(), str(tag).title())
 
     def update_categories(self) -> list[str]:
         tags = self._get(
@@ -123,7 +214,10 @@ class RadioBrowser(Channel):
             {"order": "stationcount", "reverse": "true", "hidebroken": "true", "limit": 80},
         )
         # "Top" + "All" pinned first, then the tags A–Z with the countries beside them.
-        names = sorted({self._pretty(t["name"]) for t in tags if t.get("name")})
+        names = sorted({
+            self._pretty(t["name"]) for t in (tags if isinstance(tags, list) else ())
+            if isinstance(t, dict) and isinstance(t.get("name"), str) and t["name"].strip()
+        })
         try:
             names += sorted(self._country_map(refresh=True))
         except (http.RequestCancelled, http.RequestDeadlineExceeded):
@@ -140,12 +234,13 @@ class RadioBrowser(Channel):
     @staticmethod
     def _date(value) -> str:
         """"2026-11-06T18:02:59Z" -> "2026-11-06"."""
-        return value[:10] if isinstance(value, str) and re.match(r"\d{4}-\d{2}-\d{2}", value) else ""
+        return value[:10] if isinstance(value, str) and _DATE_RE.match(value) else ""
 
     @staticmethod
     def _location(s: dict) -> str:
         lat, lon = s.get("geo_lat"), s.get("geo_long")
-        if all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in (lat, lon)):
+        if (isinstance(lat, (int, float)) and not isinstance(lat, bool) and math.isfinite(lat)
+                and isinstance(lon, (int, float)) and not isinstance(lon, bool) and math.isfinite(lon)):
             return f"{lat:.3f}, {lon:.3f}"
         return ""
 

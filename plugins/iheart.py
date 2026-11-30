@@ -9,11 +9,14 @@ stations' genres, and "★ All Stations" is everything — filtered locally, no 
 
 from __future__ import annotations
 
+import math
+
 from ...net import http
 from ..base import Channel, make_row
 
 API = "https://us.api.iheart.com/api/v2/content/liveStations"
 PAGE = 500
+_MAX_TOTAL = 20000
 
 
 class IHeart(Channel):
@@ -39,91 +42,138 @@ class IHeart(Channel):
         self._stations: list[dict] | None = None   # whole directory, cached after first load
 
     def _load(self) -> list[dict]:
-        generation, cached, current = self._snapshot_read("stations")
-        if current:
-            self._stations = cached
-            return cached
-        rows: list[dict] = []
-        seen: set[str] = set()
+        def load_all() -> list[dict]:
+            rows: list[dict] = []
+            seen: set[str] = set()
 
-        def page(offset: int) -> tuple[list, int]:
-            http.check_request_context()
-            d = http.get_json(f"{API}?limit={PAGE}&offset={offset}", timeout=20)
-            if not isinstance(d, dict):
-                raise ValueError("iHeart returned an invalid station page")
-            hits = d.get("hits")
-            if not isinstance(hits, list) or "total" not in d:
-                raise ValueError("iHeart station page is missing required fields")
-            return hits, int(d.get("total") or 0)
+            def page(offset: int) -> tuple[list, int]:
+                for attempt in (1, 2):
+                    http.check_request_context()
+                    try:
+                        d = http.get_json(f"{API}?limit={PAGE}&offset={offset}", timeout=20)
+                        break
+                    except (http.RequestCancelled, http.RequestDeadlineExceeded):
+                        raise
+                    except Exception:
+                        if attempt == 2:
+                            raise
+                        http.sleep_with_context(0.25)
+                if not isinstance(d, dict):
+                    raise ValueError("iHeart returned an invalid station page")
+                hits = d.get("hits")
+                if not isinstance(hits, list) or "total" not in d:
+                    raise ValueError("iHeart station page is missing required fields")
+                raw_total = d.get("total")
+                if raw_total is None:
+                    total = 0
+                elif isinstance(raw_total, bool):
+                    raise ValueError("iHeart station page has an invalid total")
+                else:
+                    try:
+                        f_total = float(raw_total)
+                    except (TypeError, ValueError):
+                        raise ValueError("iHeart station page has an invalid total") from None
+                    if not math.isfinite(f_total) or f_total < 0:
+                        raise ValueError("iHeart station page has an invalid total")
+                    total = int(f_total)
+                return hits, total
 
-        def add(hits: list) -> None:
-            for r in self._map(hits):
-                if r["url"] not in seen:
-                    seen.add(r["url"])
-                    rows.append(r)
+            def add(hits: list) -> None:
+                for r in self._map(hits):
+                    if r["url"] not in seen:
+                        seen.add(r["url"])
+                        rows.append(r)
 
-        hits, total = page(0)
-        offset = len(hits)
-        add(hits)
-        if hits and len(hits) == PAGE and offset < total:
-            # Full pages: the rest of the directory is asked for side by side instead of one page after another
-            # (eight round trips in a row on a first open). The answers are put back in page order.
-            offsets = list(range(PAGE, min(total, 20000), PAGE))
-            for later in http.map_with_context(lambda o: page(o)[0], offsets, 4):
-                if not later:
+            hits, total = page(0)
+            if total > _MAX_TOTAL:
+                raise ValueError("iHeart directory exceeds its supported safety limit")
+            offset = len(hits)
+            add(hits)
+            if hits and len(hits) == PAGE and offset < total:
+                # Full pages: the rest of the directory is asked for side by side instead of one page after another
+                # (eight round trips in a row on a first open). The answers are put back in page order.
+                offsets = list(range(PAGE, total, PAGE))
+                for later in http.map_with_context(lambda o: page(o)[0], offsets, 4):
+                    if not later:
+                        raise ValueError("iHeart station directory ended before its reported total")
+                    offset += len(later)
+                    add(later)
+                if offset < total:                          # a page came back short in the middle
                     raise ValueError("iHeart station directory ended before its reported total")
-                offset += len(later)
-                add(later)
-            if offset < min(total, 20000):                  # a page came back short in the middle
-                raise ValueError("iHeart station directory ended before its reported total")
-        else:
-            while offset < total and offset < 20000:        # a short first page: follow the pages as they come
-                hits, _total = page(offset)
-                if not hits:
-                    raise ValueError("iHeart station directory ended before its reported total")
-                offset += len(hits)
-                add(hits)
-        if total and offset < total:
-            raise ValueError("iHeart directory exceeds its supported safety limit")
-        rows = self._snapshot_publish("stations", generation, rows)
+            else:
+                while offset < total and offset < _MAX_TOTAL:  # a short first page: follow the pages as they come
+                    hits, _total = page(offset)
+                    if not hits:
+                        raise ValueError("iHeart station directory ended before its reported total")
+                    offset += len(hits)
+                    add(hits)
+            if total and offset < total:
+                raise ValueError("iHeart directory exceeds its supported safety limit")
+            return rows
+
+        rows = self._snapshot_get_or_load("stations", load_all)
         self._stations = rows
         return rows
 
     @staticmethod
     def _genre(station: dict) -> str:
-        genres = station.get("genres") or []
+        genres = station.get("genres")
+        if not isinstance(genres, list):
+            return "Other"
         for g in genres:
             if isinstance(g, dict) and g.get("primary"):
-                return g.get("name", "") or "Other"
+                name = g.get("name")
+                return name if isinstance(name, str) and name else "Other"
         if genres and isinstance(genres[0], dict):
-            return genres[0].get("name", "") or "Other"
+            name = genres[0].get("name")
+            return name if isinstance(name, str) and name else "Other"
         return "Other"
 
     @classmethod
     def _map(cls, hits) -> list[dict]:
+        if not isinstance(hits, list):
+            return []
         out = []
         for s in hits:
-            st = s.get("streams") or {}
+            if not isinstance(s, dict):
+                continue
+            st = s.get("streams")
+            if not isinstance(st, dict):
+                continue
             url = (st.get("secure_shoutcast_stream") or st.get("secure_hls_stream")
                    or st.get("shoutcast_stream") or st.get("hls_stream") or "")
-            if not url:
+            if not isinstance(url, str) or not url:
                 continue
-            mk = (s.get("markets") or [{}])[0] if s.get("markets") else {}
-            loc = ", ".join(p for p in (mk.get("city", ""), mk.get("stateAbbreviation", "")) if p)
-            tag = f"{s.get('band', '')} {s.get('callLetters', '')}".strip()
-            names = [g.get("name") for g in (s.get("genres") or []) if isinstance(g, dict) and g.get("name")]
+            markets = s.get("markets")
+            mk = markets[0] if isinstance(markets, list) and markets and isinstance(markets[0], dict) else {}
+            city = mk.get("city") if isinstance(mk.get("city"), str) else ""
+            state = mk.get("stateAbbreviation") if isinstance(mk.get("stateAbbreviation"), str) else ""
+            loc = ", ".join(p for p in (city, state) if p)
+            band = s.get("band") if isinstance(s.get("band"), str) else ""
+            call_letters = s.get("callLetters") if isinstance(s.get("callLetters"), str) else ""
+            tag = f"{band} {call_letters}".strip()
+            genres = s.get("genres")
+            names = [
+                g.get("name") for g in (genres if isinstance(genres, list) else ())
+                if isinstance(g, dict) and isinstance(g.get("name"), str) and g.get("name")
+            ]
+            name = s.get("name") if isinstance(s.get("name"), str) else ""
+            raw_id = s.get("id")
+            sid = "" if raw_id is None or isinstance(raw_id, bool) else str(raw_id).strip()
+            country = mk.get("country") if isinstance(mk.get("country"), str) and mk.get("country") else "US"
+            logo = s.get("logo") if isinstance(s.get("logo"), str) else ""
             out.append(make_row(
-                title=s.get("name", "") or s.get("callLetters", ""),
+                title=name or call_letters,
                 url=url,
-                homepage=f"https://www.iheart.com/live/{s.get('id', '')}/",
+                homepage=f"https://www.iheart.com/live/{sid}/" if sid else "https://www.iheart.com/",
                 genre=cls._genre(s),
-                country=(mk.get("country", "") or "US"),
+                country=country,
                 description=" · ".join(p for p in (loc, tag) if p),
-                favicon=s.get("logo", "") or "",
+                favicon=logo,
                 format="audio/aac",
                 listformat="url",
-                extra={"call_letters": s.get("callLetters"), "band": s.get("band"), "frequency": s.get("freq") or None,
-                       "city": mk.get("city"), "state": mk.get("stateAbbreviation"), "audience": s.get("cume"),
+                extra={"call_letters": call_letters or None, "band": band or None, "frequency": s.get("freq") or None,
+                       "city": city or None, "state": state or None, "audience": s.get("cume"),
                        "station_format": s.get("format"), "owner": s.get("provider"),
                        "genres": ", ".join(names), "site": s.get("website")},
             ))

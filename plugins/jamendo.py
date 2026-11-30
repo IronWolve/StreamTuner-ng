@@ -31,18 +31,25 @@ class Jamendo(Channel):
     def update_streams(self, category: str, search: str | None = None) -> list[dict]:
         data = http.get_json(f"{API}/radios/",
                              {"client_id": CID, "format": "json", "limit": "200"}, timeout=20)
-        radios = data.get("results", []) if isinstance(data, dict) else []
-        head = data.get("headers") if isinstance(data, dict) else None
+        if not isinstance(data, dict):
+            raise ValueError("Jamendo returned an invalid radio list")
+        head = data.get("headers")
         if isinstance(head, dict) and str(head.get("status", "success")).lower() not in ("success", "ok"):
             # Jamendo answers HTTP 200 with a failure header (bad or blocked client id, rate limit): say so
             raise ValueError("Jamendo refused the request: " + str(head.get("error_message") or head.get("code") or "failed")[:120])
+        raw_radios = data.get("results")
+        radios = [rd for rd in raw_radios if isinstance(rd, dict)] if isinstance(raw_radios, list) else []
 
         def stream_of(rd):
             http.check_request_context()
             try:
                 s = http.get_json(f"{API}/radios/stream/",
                                   {"client_id": CID, "id": rd.get("id"), "format": "json"}, timeout=12)
-                return (s.get("results") or [{}])[0]
+                if not isinstance(s, dict):
+                    return {}
+                results = s.get("results")
+                first = results[0] if isinstance(results, list) and results else None
+                return first if isinstance(first, dict) else {}
             except (http.RequestCancelled, http.RequestDeadlineExceeded):
                 raise
             except Exception:  # noqa: BLE001 — a missing stream just drops that radio
@@ -52,17 +59,25 @@ class Jamendo(Channel):
 
         rows = []
         for rd, res in zip(radios, streams):
-            url = res.get("stream") or ""
-            name = rd.get("dispname") or rd.get("name") or ""
+            if not isinstance(res, dict):
+                continue
+            url = res.get("stream") if isinstance(res.get("stream"), str) else ""
+            disp = rd.get("dispname") if isinstance(rd.get("dispname"), str) else ""
+            rname = rd.get("name") if isinstance(rd.get("name"), str) else ""
+            name = disp or rname
             if not url or not name:
                 continue
             if search and search.lower() not in name.lower():
                 continue
+            img = (
+                rd.get("image") if isinstance(rd.get("image"), str) and rd.get("image")
+                else (res.get("image") if isinstance(res.get("image"), str) else "")
+            )
             rows.append(make_row(
                 title=name,
                 url=url,                              # streaming.jamendo.com/Jam<Name> — direct mp3
                 extra={"radio_id": rd.get("id"), "kind": rd.get("type")},
-                favicon=rd.get("image") or res.get("image") or "",
+                favicon=img,
                 format="audio/mpeg",
                 listformat="url",
             ))
