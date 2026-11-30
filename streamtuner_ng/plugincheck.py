@@ -15,6 +15,13 @@ from pathlib import Path
 from . import APP_NAME, __version__
 
 
+def _class_id(cls) -> str:
+    raw = getattr(cls, 'id', '')
+    if isinstance(raw, str) and raw:
+        return raw
+    return cls.__name__.lower().lstrip('_')
+
+
 def list_plugins(probe: list[str] | None = None) -> int:
     """Print the plugin folders, every provider that loads (with its file) and every failure.
 
@@ -45,7 +52,7 @@ def list_plugins(probe: list[str] | None = None) -> int:
     rows = []
     duplicates = []
     for cls in [*classes, *user_classes]:
-        cid = getattr(cls, 'id', '') or cls.__name__
+        cid = _class_id(cls)
         if cls.__module__.endswith(('.bookmarks', '.local')):
             continue
         try:
@@ -58,7 +65,8 @@ def list_plugins(probe: list[str] | None = None) -> int:
         seen[cid] = source
         yours = _Profile.dir.resolve() / 'plugins' in source.parents or (not shared and mine.resolve() in source.parents)
         flags = ('  [yours]' if yours else '') + ('  [local files]' if getattr(cls, 'local_files', False) else '')
-        rows.append((cid, getattr(cls, 'title', ''), source, flags))
+        title = str(getattr(cls, 'title', '') or '')
+        rows.append((cid, title, source, flags))
     for cid, title, source, flags in sorted(rows):
         print(f'  {cid:<16} {title:<28} {source.name}{flags}')
     for name, error in errors:
@@ -86,13 +94,13 @@ def _probe(ids: list[str], classes: list, rows: list) -> int:
         config = Config(Path(folder))
         host = PluginHost(config)
         for cls in classes:
-            cid = getattr(cls, 'id', '')
+            cid = _class_id(cls)
             if cid in wanted and cid not in host.channels:
                 try:
                     host.register(cls(config))
                     host.set_enabled(cid, True)
                 except BaseException as exc:  # noqa: BLE001 - report, never crash
-                    print(f'  probe  {cid:<16} FAILED to start: {exc}')
+                    print(f'  probe  {cid:<16} FAILED to start: {config.redact(exc)}')
                     failures += 1
         for cid in sorted(wanted):
             if cid not in host.channels:

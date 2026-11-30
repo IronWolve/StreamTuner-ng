@@ -32,10 +32,15 @@ class Local(Channel):
         if config is not None:
             data = config.load("local")
             self._rows = station_rows(data.get("stations")) if isinstance(data, dict) else []
-        if config is not None:
-            self._store_estimate = config.estimate_station_lists("local", {"stations": self._rows})
-        else:
-            self._store_estimate = 0
+        self._store_estimate: int | None = None
+
+    def _current_estimate(self) -> int:
+        if self._store_estimate is None:
+            self._store_estimate = (
+                self.config.estimate_station_lists("local", {"stations": self._rows})
+                if self.config is not None else 0
+            )
+        return self._store_estimate
 
     def _save(self) -> None:
         if self.config is not None:
@@ -48,7 +53,8 @@ class Local(Channel):
         previous = next((r for r in self._rows if r.get("url") == row["url"]), None)
         if previous is None and len(self._rows) >= MAX_ROWS:
             raise ValueError(f"Local supports at most {MAX_ROWS:,} stations")
-        estimate = self._store_estimate
+        base_estimate = self._current_estimate()
+        estimate = base_estimate
         if previous is not None and self.config is not None:
             estimate -= self.config.row_size_budget(previous)
         if self.config is not None:
@@ -56,7 +62,7 @@ class Local(Channel):
             estimate += self.config.row_size_budget(row)
             if estimate > self.config.store_max_bytes:
                 raise ValueError("Local stations would exceed the supported storage limit")
-        old_rows, old_estimate = self._rows, self._store_estimate
+        old_rows, old_estimate = self._rows, base_estimate
         self._rows = [*filter(lambda r: r.get("url") != row["url"], self._rows), row]
         self._store_estimate = estimate
         try:
@@ -80,10 +86,7 @@ class Local(Channel):
     def prepare_many(self, rows) -> LocalImportPlan:
         """Normalize and budget station rows on a worker, without changing Local."""
         baseline_rows = self._rows
-        baseline_estimate = (
-            self.config.estimate_station_lists("local", {"stations": baseline_rows})
-            if self.config is not None else 0
-        )
+        cached_estimate = self._store_estimate
         if isinstance(rows, list) and len(rows) > MAX_ROWS:
             raise ValueError(f"Local import exceeds {MAX_ROWS:,} rows")
         have = {r.get("url") for r in baseline_rows}
@@ -95,18 +98,26 @@ class Local(Channel):
             additions.append(dict(r))
             have.add(u)
         if not additions:
-            return LocalImportPlan(baseline_rows, baseline_rows, baseline_estimate, 0)
+            return LocalImportPlan(
+                baseline_rows, baseline_rows,
+                cached_estimate if cached_estimate is not None else 0, 0,
+            )
         if len(baseline_rows) + len(additions) > MAX_ROWS:
             raise ValueError(
                 f"Local import would exceed {MAX_ROWS:,} stations; "
                 f"{len(baseline_rows):,} are already saved"
             )
-        estimate = baseline_estimate
         if self.config is not None:
             self.config.assert_store_writable("local")
-            estimate += sum(self.config.row_size_budget(r) for r in additions)
+            if cached_estimate is not None and self._rows is baseline_rows:
+                baseline_estimate = cached_estimate
+            else:
+                baseline_estimate = self.config.estimate_station_lists("local", {"stations": baseline_rows})
+            estimate = baseline_estimate + sum(self.config.row_size_budget(r) for r in additions)
             if estimate > self.config.store_max_bytes:
                 raise ValueError("Local import would exceed the supported storage limit")
+        else:
+            estimate = 0
         return LocalImportPlan(baseline_rows, [*baseline_rows, *additions], estimate, len(additions))
 
     def plan_is_current(self, plan: LocalImportPlan) -> bool:
@@ -131,15 +142,24 @@ class Local(Channel):
         return True
 
     def remove(self, url: str) -> None:
-        removed = [r for r in self._rows if r.get("url") == url]
-        if not removed:
+        kept = []
+        removed_cost = 0
+        found = False
+        for r in self._rows:
+            if r.get("url") == url:
+                found = True
+                if self._store_estimate is not None and self.config is not None:
+                    removed_cost += self.config.row_size_budget(r)
+            else:
+                kept.append(r)
+        if not found:
             return
         if self.config is not None:
             self.config.assert_store_writable("local")
         old_rows, old_estimate = self._rows, self._store_estimate
-        self._rows = [r for r in self._rows if r.get("url") != url]
-        if self.config is not None:
-            self._store_estimate -= sum(self.config.row_size_budget(r) for r in removed)
+        self._rows = kept
+        if self._store_estimate is not None:
+            self._store_estimate = max(0, self._store_estimate - removed_cost)
         try:
             self._save()
         except Exception:

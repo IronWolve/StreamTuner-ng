@@ -43,10 +43,15 @@ class Bookmarks(Channel):
         self.favourite: list[dict] = station_rows(data.get("favourite"))
         self.history: list[dict] = station_rows(data.get("history"))[:HISTORY_MAX]
         self._fav_urls = {r.get("url") for r in self.favourite}
-        self._store_estimate = (
-            config.estimate_station_lists("bookmarks", {"favourite": self.favourite, "history": self.history})
-            if config is not None else 0
-        )
+        self._store_estimate: int | None = None
+
+    def _current_estimate(self) -> int:
+        if self._store_estimate is None:
+            self._store_estimate = (
+                self.config.estimate_station_lists("bookmarks", {"favourite": self.favourite, "history": self.history})
+                if self.config is not None else 0
+            )
+        return self._store_estimate
 
     def _row_cost(self, row: dict) -> int:
         return self.config.row_size_budget(row) if self.config is not None else 0
@@ -88,9 +93,10 @@ class Bookmarks(Channel):
             return
         if len(self.favourite) >= MAX_ROWS:
             raise ValueError(f"Favorites supports at most {MAX_ROWS:,} stations")
-        estimate = self._store_estimate + self._row_cost(row)
+        base_estimate = self._current_estimate()
+        estimate = base_estimate + self._row_cost(row)
         self._check_estimate(estimate)
-        old_favourite, old_urls, old_estimate = self.favourite, self._fav_urls, self._store_estimate
+        old_favourite, old_urls, old_estimate = self.favourite, self._fav_urls, base_estimate
         self.favourite = [*self.favourite, dict(row)]
         self._fav_urls = {*self._fav_urls, url}
         self._store_estimate = estimate
@@ -120,9 +126,10 @@ class Bookmarks(Channel):
                 f"Favorites import would exceed {MAX_ROWS:,} stations; "
                 f"{len(self.favourite):,} are already saved"
             )
-        estimate = self._store_estimate + sum(self._row_cost(row) for row in additions)
+        base_estimate = self._current_estimate()
+        estimate = base_estimate + sum(self._row_cost(row) for row in additions)
         self._check_estimate(estimate)
-        old_favourite, old_urls, old_estimate = self.favourite, self._fav_urls, self._store_estimate
+        old_favourite, old_urls, old_estimate = self.favourite, self._fav_urls, base_estimate
         self.favourite = [*self.favourite, *additions]
         self._fav_urls = have
         self._store_estimate = estimate
@@ -150,12 +157,8 @@ class Bookmarks(Channel):
         """Normalize and budget a backup on a worker, without mutating saved lists."""
         baseline_favourite = self.favourite
         baseline_history = self.history
+        cached_estimate = self._store_estimate
         have_fav = {r.get("url") for r in baseline_favourite}
-        baseline_estimate = (
-            self.config.estimate_station_lists(
-                "bookmarks", {"favourite": baseline_favourite, "history": baseline_history}
-            ) if self.config is not None else 0
-        )
         if isinstance(favourites, list) and len(favourites) > MAX_ROWS:
             raise ValueError(f"Favorites import exceeds {MAX_ROWS:,} rows")
         if isinstance(history, list) and len(history) > MAX_ROWS:
@@ -175,11 +178,36 @@ class Bookmarks(Channel):
         have_history = {r.get("url") for r in baseline_history}
         fresh = [dict(r) for r in station_rows(history)
                  if r.get("url") and r.get("url") not in have_history]
-        candidate_history = (fresh + baseline_history)[:HISTORY_MAX] if fresh else baseline_history
+        combined_history = (fresh + baseline_history) if fresh else baseline_history
+        candidate_history = combined_history[:HISTORY_MAX] if fresh else baseline_history
+        dropped_history = combined_history[HISTORY_MAX:] if fresh else []
         candidate_favourites = baseline_favourite + additions if additions else baseline_favourite
         changed = bool(additions or fresh)
-        estimate = (self._estimate(candidate_favourites, candidate_history)
-                    if changed else baseline_estimate)
+        if not changed:
+            estimate = cached_estimate if cached_estimate is not None else 0
+        elif self.config is not None:
+            self.config.assert_store_writable("bookmarks")
+            if (cached_estimate is not None
+                    and self.favourite is baseline_favourite
+                    and self.history is baseline_history):
+                baseline_estimate = cached_estimate
+            else:
+                baseline_estimate = self.config.estimate_station_lists(
+                    "bookmarks", {"favourite": baseline_favourite, "history": baseline_history}
+                )
+            estimate = (
+                baseline_estimate
+                + sum(self._row_cost(r) for r in additions)
+                + sum(self._row_cost(r) for r in fresh)
+                - sum(self._row_cost(r) for r in dropped_history)
+            )
+            if estimate > self.config.store_max_bytes:
+                raise ValueError(
+                    f"Favorites and History would exceed the supported "
+                    f"{self.config.store_max_bytes:,}-byte storage limit"
+                )
+        else:
+            estimate = 0
         return BookmarkImportPlan(
             baseline_favourite, baseline_history, candidate_favourites, candidate_history,
             frozenset(have_fav), estimate, len(additions), len(fresh), changed,
@@ -215,16 +243,28 @@ class Bookmarks(Channel):
         return True
 
     def remove(self, url: str) -> None:
-        removed = [r for r in self.favourite if r.get("url") == url]
-        if not removed:
+        if url not in self._fav_urls:
             return
         if self.config is not None:
             self.config.assert_store_writable("bookmarks")
+        kept = []
+        removed_cost = 0
+        found = False
+        for r in self.favourite:
+            if r.get("url") == url:
+                found = True
+                if self._store_estimate is not None:
+                    removed_cost += self._row_cost(r)
+            else:
+                kept.append(r)
+        if not found:
+            return
         old_favourite, old_urls, old_estimate = self.favourite, self._fav_urls, self._store_estimate
-        self.favourite = [r for r in self.favourite if r.get("url") != url]
+        self.favourite = kept
         self._fav_urls = set(self._fav_urls)
         self._fav_urls.discard(url)
-        self._store_estimate -= sum(self._row_cost(r) for r in removed)
+        if self._store_estimate is not None:
+            self._store_estimate = max(0, self._store_estimate - removed_cost)
         try:
             self._save()
         except Exception:
@@ -232,38 +272,45 @@ class Bookmarks(Channel):
             raise
 
     def toggle(self, row: dict) -> bool:
-        url = row.get("url", "")
+        norm = station_row(row)
+        if norm is None:
+            return False
+        url = norm["url"]
         if self.is_favourite(url):
             self.remove(url)
             return False
-        self.add(row)
-        return True
+        self.add(norm)
+        return self.is_favourite(url)
 
     def set_favicon(self, url: str, favicon_url: str) -> None:
         """Stamp a derived favicon onto a saved favourite that had none (icon-less stations
         get one in the background when you add them)."""
-        if not valid_url(favicon_url, web=True):
+        if url not in self._fav_urls or not valid_url(favicon_url, web=True):
             return
         updated = []
         delta = 0
+        changed = False
         for row in self.favourite:
             if row.get("url") == url and not row.get("favicon"):
                 replacement = dict(row, favicon=favicon_url)
                 delta += self._row_cost(replacement) - self._row_cost(row)
                 updated.append(replacement)
+                changed = True
             else:
                 updated.append(row)
-        if delta or updated != self.favourite:
-            estimate = self._store_estimate + delta
-            self._check_estimate(estimate)
-            old_favourite, old_estimate = self.favourite, self._store_estimate
-            self.favourite = updated
-            self._store_estimate = estimate
-            try:
-                self._save()
-            except Exception:
-                self.favourite, self._store_estimate = old_favourite, old_estimate
-                raise
+        if not changed:
+            return
+        base_estimate = self._current_estimate()
+        estimate = base_estimate + delta
+        self._check_estimate(estimate)
+        old_favourite, old_estimate = self.favourite, base_estimate
+        self.favourite = updated
+        self._store_estimate = estimate
+        try:
+            self._save()
+        except Exception:
+            self.favourite, self._store_estimate = old_favourite, old_estimate
+            raise
 
     # ---- history ----
     def add_history(self, row: dict) -> None:
@@ -276,10 +323,11 @@ class Bookmarks(Channel):
         dropped = history[HISTORY_MAX:]
         del history[HISTORY_MAX:]
         removed = [r for r in self.history if r.get("url") == url]
-        estimate = (self._store_estimate - sum(self._row_cost(r) for r in removed)
+        base_estimate = self._current_estimate()
+        estimate = (base_estimate - sum(self._row_cost(r) for r in removed)
                     + self._row_cost(row) - sum(self._row_cost(r) for r in dropped))
         self._check_estimate(estimate)
-        old_history, old_estimate = self.history, self._store_estimate
+        old_history, old_estimate = self.history, base_estimate
         self.history = history
         self._store_estimate = estimate
         try:

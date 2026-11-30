@@ -1,10 +1,12 @@
 """Validation and redaction at the untrusted station/data boundaries (Qt-free)."""
 from __future__ import annotations
 
+import math
 import re
-from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, quote_plus, urlencode, urlsplit, urlunsplit
 
 NETWORK_SCHEMES = frozenset(('http', 'https', 'icy', 'mmsh'))
+_WEB_SCHEMES = frozenset(('http', 'https'))
 AUDIOADDICT_DOMAINS = frozenset(('di.fm', 'radiotunes.com', 'jazzradio.com',
                                'rockradio.com', 'classicalradio.com', 'zenradio.com'))
 MAX_URL = 8192
@@ -28,6 +30,8 @@ _EXTRA_KEY = re.compile(r'[a-z][a-z0-9_]{0,23}\Z')
 _CONTROL = re.compile(r'[\x00-\x1f\x7f]')
 _IDENTIFIER = re.compile(r'[a-zA-Z0-9_][a-zA-Z0-9_-]{0,63}\Z')
 _SECRET = re.compile(r'(?:password|passwd|secret|token|authorization|credential|listen.?key|api.?key)', re.I)
+_URL_RE = re.compile(r'(?:https?|icy|mmsh|audioaddict)://[^\s<>"\x27]+', re.I)
+_PCT_HEX = re.compile(r'%[0-9A-F]{2}')
 
 
 def valid_id(value: object) -> bool:
@@ -116,10 +120,11 @@ def _coerce_extra(value: object, kind: str | None):
     if kind in ('text', 'date'):
         if not isinstance(value, (str, int, float)):
             return None
-        return _CONTROL.sub(' ', str(value))[:32 if kind == 'date' else MAX_EXTRA_TEXT].strip()
+        lim = 32 if kind == 'date' else MAX_EXTRA_TEXT
+        return _CONTROL.sub(' ', str(value)[:lim]).strip()
     # Undeclared shape (stores, caches, backups): keep plain, bounded scalars only.
     if isinstance(value, str):
-        return _CONTROL.sub(' ', value)[:MAX_EXTRA_TEXT].strip()
+        return _CONTROL.sub(' ', value[:MAX_EXTRA_TEXT]).strip()
     if isinstance(value, int):
         return max(-2**53, min(2**53, value))
     if isinstance(value, float):
@@ -127,20 +132,43 @@ def _coerce_extra(value: object, kind: str | None):
     return None
 
 
-def clean_extra(value: object, columns: list | None = None) -> dict | None:
+def _valid_extra_types(columns: list) -> dict[str, str]:
+    return {
+        key: kind for _label, key, kind in columns
+        if isinstance(key, str) and _EXTRA_KEY.fullmatch(key)
+        and key not in RESERVED_ROW_KEYS and not is_secret_key(key)
+    }
+
+
+def clean_extra(value: object, columns: list | None = None, *,
+                _types: dict[str, str] | None = None) -> dict | None:
     """Bound a row's `extra` dict. With `columns` (a plugin's declared set) only declared keys
     survive, coerced to their type; without it (stores, caches, backups) any well-formed key does."""
     if not isinstance(value, dict) or not value:
         return None
-    types = {key: kind for _label, key, kind in columns} if columns is not None else None
+    types = _types if _types is not None else (_valid_extra_types(columns) if columns is not None else None)
+    if types is not None:
+        if not types:
+            return None
+        out = {}
+        for key, raw in value.items():
+            if len(out) >= MAX_EXTRA_COLUMNS:
+                break
+            kind = types.get(key)
+            if kind is None:
+                continue
+            cleaned = _coerce_extra(raw, kind)
+            if cleaned is not None and cleaned != '':
+                out[key] = cleaned
+        return out or None
     out = {}
     for key, raw in value.items():
         if len(out) >= MAX_EXTRA_COLUMNS:
             break
         if (not isinstance(key, str) or not _EXTRA_KEY.fullmatch(key) or key in RESERVED_ROW_KEYS
-                or is_secret_key(key) or (types is not None and key not in types)):
+                or is_secret_key(key)):
             continue
-        cleaned = _coerce_extra(raw, types.get(key) if types is not None else None)
+        cleaned = _coerce_extra(raw, None)
         if cleaned is not None and cleaned != '':
             out[key] = cleaned
     return out or None
@@ -151,6 +179,8 @@ def clean_extra(value: object, columns: list | None = None) -> dict | None:
 # accepts (the port range is checked in code); everything else goes through the full check, so this can only say yes.
 _PLAIN_URL = re.compile(r'([A-Za-z][A-Za-z0-9+.-]{0,9})://[A-Za-z0-9][A-Za-z0-9.-]*(?::([0-9]{1,5}))?'
                         r'(?:[/?#][^\x00-\x20\x7f\\]*)?\Z', re.ASCII)
+_PLAIN_LOWER_URL = re.compile(r'[a-z][a-z0-9+.-]{0,9}://[A-Za-z0-9][A-Za-z0-9.-]*(?::[0-9]{1,5})?'
+                              r'(?:/[^\x00-\x20\x7f\\?#]*)?\Z', re.ASCII)
 
 
 def valid_url(value: object, *, token: bool = False, web: bool = False, local: bool = False) -> bool:
@@ -162,7 +192,7 @@ def valid_url(value: object, *, token: bool = False, web: bool = False, local: b
     if plain is not None:
         port = plain.group(2)
         if (port is None or 1 <= int(port) <= 65535) and \
-                plain.group(1).lower() in ({'http', 'https'} if web else NETWORK_SCHEMES):
+                plain.group(1).lower() in (_WEB_SCHEMES if web else NETWORK_SCHEMES):
             return True
     return _valid_url_full(value, token=token, web=web, local=local)
 
@@ -183,7 +213,7 @@ def _valid_url_full(value: str, *, token: bool = False, web: bool = False, local
             return (url.hostname in AUDIOADDICT_DOMAINS and url.port is None
                     and bool(re.fullmatch(r'/[a-zA-Z0-9_-]+', url.path))
                     and not url.query and not url.fragment)
-        return url.scheme in ({'http', 'https'} if web else NETWORK_SCHEMES)
+        return url.scheme in (_WEB_SCHEMES if web else NETWORK_SCHEMES)
     except (ValueError, UnicodeError):
         return False
 
@@ -227,6 +257,11 @@ def display_url(value: object) -> str:
     """The address as drawn in the table and Station Info: the real path and query are shown, but the
     value of a credential-looking parameter (token, api_key, key, session, ...) and a user:password
     part are hidden, so a screen share never leaks one. A query with unnamed parts is hidden whole."""
+    if not isinstance(value, str) or not value:
+        return ''
+    if ('@' not in value and '?' not in value and '#' not in value
+            and 'prem' not in value.lower() and _PLAIN_LOWER_URL.match(value)):
+        return value
     value = copy_url(value)
     try:
         url = urlsplit(value)
@@ -243,6 +278,35 @@ def display_url(value: object) -> str:
         return urlunsplit((url.scheme, host, url.path, '&'.join(parts), url.fragment))
     except (ValueError, UnicodeError):
         return '[invalid URL]'
+
+
+def _lower_pct(text: str) -> str:
+    return _PCT_HEX.sub(lambda m: m.group(0).lower(), text) if '%' in text else text
+
+
+def _secret_patterns(secrets) -> tuple[str, ...]:
+    if not secrets:
+        return ()
+    variants: list[str] = []
+    seen: set[str] = set()
+    for secret in secrets:
+        if not isinstance(secret, str) or not secret:
+            continue
+        q = quote(secret, safe='')
+        qp = quote_plus(secret, safe='')
+        for candidate in (secret, q, qp, _lower_pct(q), _lower_pct(qp)):
+            if candidate and candidate not in seen:
+                seen.add(candidate)
+                variants.append(candidate)
+    variants.sort(key=len, reverse=True)
+    return tuple(variants)
+
+
+def _replace_patterns(text: str, patterns: tuple[str, ...]) -> str:
+    for pattern in patterns:
+        if pattern in text:
+            text = text.replace(pattern, '[redacted]')
+    return text
 
 
 def redact_url(value: object) -> str:
@@ -263,11 +327,11 @@ def redact_url(value: object) -> str:
 
 def redact_text(value: object, secrets=()) -> str:
     text = str(value)
-    for secret in secrets:
-        if isinstance(secret, str) and secret:
-            text = text.replace(secret, '[redacted]').replace(quote(secret, safe=''), '[redacted]')
-    return re.sub(r'(?:https?|icy|mmsh|audioaddict)://[^\s<>"\x27]+',
-                  lambda m: redact_url(m.group()), text, flags=re.I)
+    if '://' in text:
+        text = _URL_RE.sub(lambda m: redact_url(m.group()), text)
+    if secrets:
+        text = _replace_patterns(text, _secret_patterns(secrets))
+    return text
 
 
 def export_url(value: str) -> str:
@@ -287,13 +351,16 @@ def export_url(value: str) -> str:
         return "[invalid URL]"
 
 
+def _export_text_with_patterns(text: str, patterns: tuple[str, ...]) -> str:
+    if '://' in text:
+        text = _URL_RE.sub(lambda m: export_url(m.group()), text)
+    if patterns:
+        text = _replace_patterns(text, patterns)
+    return text
+
+
 def export_text(value: object, secrets=()) -> str:
-    text = str(value)
-    for secret in secrets:
-        if isinstance(secret, str) and secret:
-            text = text.replace(secret, "[redacted]").replace(quote(secret, safe=""), "[redacted]")
-    return re.sub(r'(?:https?|icy|mmsh|audioaddict)://[^\s<>"\x27]+',
-                  lambda m: export_url(m.group()), text, flags=re.I)
+    return _export_text_with_patterns(str(value), _secret_patterns(secrets))
 
 
 def csv_cell(value: object, secrets=()) -> str:
@@ -302,16 +369,24 @@ def csv_cell(value: object, secrets=()) -> str:
     return "'" + text if suspicious or text.startswith(('\t', '\r', '\n')) else text
 
 
-def scrub_data(value, *, depth: int = 0, secrets=()):
+def _scrub_value(value, depth: int, patterns: tuple[str, ...]):
     if depth > 20:
         return None
     if isinstance(value, dict):
-        return {str(k): scrub_data(v, depth=depth + 1, secrets=secrets) for k, v in value.items() if not is_secret_key(k)}
+        return {str(k): _scrub_value(v, depth + 1, patterns) for k, v in value.items() if not is_secret_key(k)}
     if isinstance(value, (list, tuple)):
-        return [scrub_data(v, depth=depth + 1, secrets=secrets) for v in value[:MAX_ROWS]]
+        return [_scrub_value(v, depth + 1, patterns) for v in value[:MAX_ROWS]]
     if isinstance(value, str):
-        return export_text(value, secrets)
-    return value if value is None or isinstance(value, (bool, int, float)) else None
+        return _export_text_with_patterns(value, patterns)
+    if value is None or isinstance(value, (bool, int)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    return None
+
+
+def scrub_data(value, *, depth: int = 0, secrets=()):
+    return _scrub_value(value, depth, _secret_patterns(secrets))
 
 
 def backup_bundle(value: object) -> dict:
@@ -337,7 +412,8 @@ def backup_bundle(value: object) -> dict:
     return output
 
 
-def station_row(value: object, *, local: bool = False, columns: list | None = None) -> dict | None:
+def station_row(value: object, *, local: bool = False, columns: list | None = None,
+                _extra_types: dict[str, str] | None = None) -> dict | None:
     """Normalize data without executing plugin code or importing Qt."""
     if not isinstance(value, dict):
         return None
@@ -360,7 +436,7 @@ def station_row(value: object, *, local: bool = False, columns: list | None = No
             out[key] = max(0, min(2**31 - 1, int(value.get(key, 0))))
         except (TypeError, ValueError, OverflowError):
             out[key] = 0
-    extra = clean_extra(value.get('extra'), columns)
+    extra = clean_extra(value.get('extra'), columns, _types=_extra_types)
     if extra:
         out['extra'] = extra
     if valid_id(value.get('_source')):
@@ -370,7 +446,7 @@ def station_row(value: object, *, local: bool = False, columns: list | None = No
     return out
 
 
-def reject_reason(candidate: object) -> str:
+def reject_reason(candidate: object, *, local: bool = False) -> str:
     """Short, credential-free reason a plugin row was refused (for plugin authors)."""
     if not isinstance(candidate, dict):
         return 'row is not a dict'
@@ -378,12 +454,18 @@ def reject_reason(candidate: object) -> str:
     if not isinstance(url, str) or not url.strip():
         return 'missing url'
     try:
-        scheme = urlsplit(url.strip()).scheme.lower()
+        parsed = urlsplit(url.strip())
+        scheme = parsed.scheme.lower()
     except ValueError:
-        scheme = ''
+        return 'invalid url'
+    if scheme == 'file':
+        if not local:
+            return "unsupported URL scheme 'file' (set local_files = True on the plugin to allow file://)"
+        if parsed.netloc not in ('', 'localhost'):
+            return "file:// URL must not have a host name (use Path(p).as_uri())"
+        return 'invalid url'
     if scheme and scheme not in NETWORK_SCHEMES:
-        return f"unsupported URL scheme '{scheme[:20]}'" + (
-            " (set local_files = True on the plugin to allow file://)" if scheme == 'file' else '')
+        return f"unsupported URL scheme '{scheme[:20]}'"
     return 'invalid url'
 
 
@@ -393,18 +475,19 @@ def station_rows(value: object, *, local: bool = False, rejected: list | None = 
     """Normalize rows. `rejected`, if given, receives one reason string per refused row."""
     if not isinstance(value, list):
         return []
+    declared = {key for _label, key, _kind in columns} if columns is not None else None
+    extra_types = _valid_extra_types(columns) if columns is not None else None
     out, seen = [], set()
     blanked: set[str] = set()
     duplicates = 0
     for candidate in value[:MAX_ROWS]:
-        row = station_row(candidate, local=local, columns=columns)
-        if (ignored is not None and columns is not None and isinstance(candidate, dict)
+        row = station_row(candidate, local=local, _extra_types=extra_types)
+        if (ignored is not None and declared is not None and isinstance(candidate, dict)
                 and isinstance(candidate.get('extra'), dict)):
-            declared = {key for _label, key, _kind in columns}
             ignored.update(str(k)[:24] for k in candidate['extra'] if k not in declared)
         if row is None and rejected is not None:
-            rejected.append(reject_reason(candidate))
-        if row and isinstance(candidate, dict):
+            rejected.append(reject_reason(candidate, local=local))
+        if notes is not None and row and isinstance(candidate, dict):
             for key in ('homepage', 'favicon'):
                 if candidate.get(key) and not row[key]:
                     blanked.add(key)

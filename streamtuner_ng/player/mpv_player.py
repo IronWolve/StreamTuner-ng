@@ -8,20 +8,76 @@ calls become safe no-ops, so the rest of the app still runs (DECISIONS D9/D5b).
 
 from __future__ import annotations
 
-import re
+import ctypes
 import math
+import re
 import threading
 import time
 from typing import Callable
 
 from ..security import redact_text, valid_url
 
+_LEVEL_KEYS = (
+    b"lavfi.astats.1.RMS_level",
+    b"lavfi.astats.2.RMS_level",
+    b"lavfi.astats.1.Peak_level",
+    b"lavfi.astats.2.Peak_level",
+    b"lavfi.astats.Overall.RMS_level",
+    b"lavfi.astats.Overall.Peak_level",
+)
+_LEVEL_KEY_SET = frozenset(_LEVEL_KEYS)
+_LEVEL_STR_KEYS = tuple(k.decode("ascii") for k in _LEVEL_KEYS)
 
-def clean_icy_title(title: str) -> str:
+
+def _decode_meta(value: object) -> str:
+    """Decode raw ICY metadata bytes (UTF-8 -> CP1252 -> Latin-1) so non-UTF-8 titles never render as repr()."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (bytes, bytearray)):
+        raw = bytes(value)
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError:
+            try:
+                return raw.decode("cp1252")
+            except UnicodeDecodeError:
+                return raw.decode("latin-1")
+    return ""
+
+
+def _parse_level(value: object) -> float:
+    try:
+        num = float(value)
+        return num if math.isfinite(num) else -100.0
+    except (TypeError, ValueError):
+        return -100.0
+
+
+def _levels_from_map(md: dict, *, bytes_keys: bool = False) -> tuple[float, float, float, float]:
+    k1r, k2r, k1p, k2p, kor, kop = _LEVEL_KEYS if bytes_keys else _LEVEL_STR_KEYS
+    has1, has2 = k1r in md, k2r in md
+    # Missing channel metadata identifies mono; a real stereo channel may
+    # simply be silent, and must not be replaced with an Overall average.
+    if not has1 and not has2:
+        left = right = _parse_level(md.get(kor, -100.0))
+        lpk = rpk = _parse_level(md.get(kop, -100.0))
+        return (left, right, lpk, rpk)
+    left = _parse_level(md.get(k1r, -100.0))
+    lpk = _parse_level(md.get(k1p, -100.0))
+    if not has2:
+        return (left, left, lpk, lpk)
+    right = _parse_level(md.get(k2r, -100.0))
+    rpk = _parse_level(md.get(k2p, -100.0))
+    return (left, right, lpk, rpk)
+
+
+def clean_icy_title(title: str | bytes) -> str:
     """Some streams (notably iHeart) stuff the ICY title with metadata tags. Two shapes:
       'Police - text="Every Breath You Take" song_spot="M" MediaBaseId="1097153" …'   (old)
       'title="Right Here Waiting",artist="Richard Marx",url="…" song_spot="F" …'        (new)
     Pull out a clean 'Artist - Title'; a normal 'Artist - Title' is returned untouched."""
+    if not isinstance(title, str):
+        title = _decode_meta(title)
     if not title:
         return ""
     title = title.strip()
@@ -51,6 +107,7 @@ class Player:
         self.available = False
         self.error = ""
         self._mpv = None
+        self._mpv_mod = None
         self._dll_handles = []
         self._volume = 70
         self._muted = False
@@ -59,9 +116,14 @@ class Player:
         self.preroll_secs = 0                 # Options -> Cache & Data -> Stream buffer; 0 starts at once
         self._preroll_gen = 0
         self._pre_paused = False
-        self._preroll_lock = threading.RLock()   # the generation check, play, stop and the unpause happen together
-        self._entry_ids = set()
-        self._end_errors = {}
+        self._preroll_lock = threading.RLock()   # the generation check, play, stop, shutdown and unpause share this lock
+        self._preroll_base_lock = self._preroll_lock
+        self._preroll_cond = threading.Condition(self._preroll_lock)
+        self._preroll_wake = threading.Event()
+        self._preroll_thread: threading.Thread | None = None
+        self._entry_ids: set[int] = set()
+        self._adopt_next = False
+        self._end_errors: dict[int, str] = {}
         self._event_lock = threading.Lock()
         self._filters: dict[str, str] = {}   # name -> ffmpeg af spec; normalize + EQ share this chain
         self.on_nowplaying = on_nowplaying
@@ -72,13 +134,19 @@ class Player:
             # PyInstaller one-file exe (sys._MEIPASS) or just sitting next to the .exe.
             if sys.platform.startswith("win"):
                 import os
+                path_entries = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
+                seen_paths = {os.path.normcase(p) for p in path_entries}
                 for d in filter(None, (getattr(sys, "_MEIPASS", None),
                                        os.path.dirname(sys.executable))):
                     try:
                         self._dll_handles.append(os.add_dll_directory(d))
                     except (OSError, AttributeError):
                         pass
-                    os.environ["PATH"] = d + os.pathsep + os.environ.get("PATH", "")
+                    norm_d = os.path.normcase(d)
+                    if norm_d not in seen_paths:
+                        path_entries.insert(0, d)
+                        seen_paths.add(norm_d)
+                os.environ["PATH"] = os.pathsep.join(path_entries)
 
             if sys.platform == "darwin" and getattr(sys, "frozen", False):
                 import os
@@ -87,6 +155,12 @@ class Player:
                 os.environ["DYLD_LIBRARY_PATH"] = sys._MEIPASS
 
             import mpv  # python-mpv -> libmpv via ctypes
+            if not sys.platform.startswith("win"):
+                import locale
+                try:
+                    locale.setlocale(locale.LC_NUMERIC, "C")
+                except locale.Error:
+                    pass
             opts = dict(video=False, idle=True, cache=True,
                         config=False, load_unsafe_playlists=False,
                         tls_verify=True,
@@ -100,36 +174,31 @@ class Player:
                 opts["ao"] = "pulse,pipewire,alsa"
             if audio_driver is not None:
                 opts["ao"] = audio_driver
-            # Probe optional script controls on an uninitialized handle. System
-            # builds must receive these flags before init can load any scripts;
-            # the minimal build has no scripting support or corresponding options.
+            # Probe optional script controls and dropout-cushion options on a single
+            # uninitialized handle so builds lacking any option degrade cleanly.
             probe = mpv._mpv_create()
-            try:
-                for option in ("load-scripts", "ytdl"):
-                    try:
-                        mpv._mpv_set_option_string(probe, option.encode(), b"no")
-                    except AttributeError as exc:
-                        if len(exc.args) < 2 or exc.args[1] != -5:  # MPV_ERROR_OPTION_NOT_FOUND
-                            raise
-                    else:
-                        opts[option.replace("-", "_")] = False
-            finally:
-                mpv._mpv_destroy(probe)
-            # A cushion against dropouts (collect ~3 s before resuming, keep 10 s ahead, a half-second sound
-            # buffer). Each is probed first: a player build without one of them simply goes without.
-            probe = mpv._mpv_create()
-            try:
-                for option, value in (("cache-pause-wait", "3"), ("demuxer-readahead-secs", "10"),
-                                      ("cache-secs", "10"), ("audio-buffer", "0.5")):
-                    try:
-                        mpv._mpv_set_option_string(probe, option.encode(), value.encode())
-                    except AttributeError as exc:
-                        if len(exc.args) < 2 or exc.args[1] not in (-5, -6, -7):   # not found / bad format / bad value
-                            raise
-                    else:
-                        opts[option.replace("-", "_")] = float(value) if "." in value else int(value)
-            finally:
-                mpv._mpv_destroy(probe)
+            if probe:
+                try:
+                    for option in ("load-scripts", "ytdl"):
+                        try:
+                            mpv._mpv_set_option_string(probe, option.encode(), b"no")
+                        except AttributeError as exc:
+                            if len(exc.args) < 2 or exc.args[1] != -5:  # MPV_ERROR_OPTION_NOT_FOUND
+                                raise
+                        else:
+                            opts[option.replace("-", "_")] = False
+                    for option, value in (("cache-pause-wait", "3"), ("demuxer-readahead-secs", "10"),
+                                          ("cache-secs", "10"), ("audio-buffer", "0.5")):
+                        try:
+                            mpv._mpv_set_option_string(probe, option.encode(), value.encode())
+                        except AttributeError as exc:
+                            if len(exc.args) < 2 or exc.args[1] not in (-5, -6, -7):   # not found / bad format / bad value
+                                raise
+                        else:
+                            opts[option.replace("-", "_")] = float(value) if "." in value else int(value)
+                finally:
+                    mpv._mpv_destroy(probe)
+            self._mpv_mod = mpv
             self._mpv = mpv.MPV(**opts)
             self._mpv.volume = self._volume
             self._mpv.mute = self._muted
@@ -139,28 +208,70 @@ class Player:
                 try:
                     title = ""
                     if isinstance(value, dict):
-                        title = value.get("icy-title") or value.get("title") or ""
+                        title = _decode_meta(value.get("icy-title")) or _decode_meta(value.get("title"))
                     title = clean_icy_title(title)
-                    if title and self.on_nowplaying:
-                        self.on_nowplaying(title)
+                    cb = self.on_nowplaying
+                    if title and cb:
+                        cb(title)
                 except Exception:  # noqa: BLE001 — never let a callback crash mpv's event thread
+                    pass
+
+            @self._mpv.event_callback("start-file")
+            def _on_start(event):
+                try:
+                    data = getattr(event, "data", None)
+                    entry_id = getattr(data, "playlist_entry_id", None)
+                    if entry_id is None:
+                        return
+                    with self._event_lock:
+                        if self._adopt_next:
+                            self._entry_ids.add(entry_id)
+                            self._adopt_next = False
+                except Exception:  # noqa: BLE001
                     pass
 
             @self._mpv.event_callback("end-file")
             def _on_end(event):
-                data = event.data
-                if data.reason != 4:  # MPV_END_FILE_REASON_ERROR
-                    return
-                message = mpv._mpv_error_string(data.error).decode('utf-8', errors='replace')
-                with self._event_lock:
-                    self._end_errors[data.playlist_entry_id] = message
-                    while len(self._end_errors) > 16:
-                        self._end_errors.pop(next(iter(self._end_errors)))
+                try:
+                    data = getattr(event, "data", None)
+                    if data is None:
+                        return
+                    reason = getattr(data, "reason", None)
+                    entry_id = getattr(data, "playlist_entry_id", None)
+                    if reason == 5:  # MPV_END_FILE_REASON_REDIRECT (playlist expansion)
+                        insert_id = getattr(data, "playlist_insert_id", 0) or 0
+                        insert_num = getattr(data, "playlist_insert_num_entries", 0) or 0
+                        with self._event_lock:
+                            if entry_id in self._entry_ids or self._adopt_next:
+                                if entry_id is not None:
+                                    self._entry_ids.add(entry_id)
+                                self._adopt_next = False
+                                if insert_id and insert_num > 0:
+                                    self._entry_ids.update(range(insert_id, insert_id + min(insert_num, 1024)))
+                        return
+                    if reason != 4:  # MPV_END_FILE_REASON_ERROR
+                        return
+                    message = mpv._mpv_error_string(data.error).decode('utf-8', errors='replace')
+                    with self._event_lock:
+                        if self._adopt_next and entry_id is not None:
+                            self._entry_ids.add(entry_id)
+                            self._adopt_next = False
+                        self._end_errors[entry_id] = message
+                        while len(self._end_errors) > 16:
+                            self._end_errors.pop(next(iter(self._end_errors)))
+                except Exception:  # noqa: BLE001
+                    pass
 
             self.available = True
             # The window enables metering only while the visualization is visible.
         except Exception as exc:  # noqa: BLE001 — any failure -> graceful degrade
             self.error = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
+            self.shutdown()
+
+    def _notify_preroll_locked(self) -> None:
+        self._preroll_wake.set()
+        if self._preroll_lock is self._preroll_base_lock:
+            self._preroll_cond.notify_all()
 
     # ---- transport (all safe no-ops when unavailable) ----
     def play(self, url: str, *, local: bool = False) -> bool:
@@ -172,19 +283,55 @@ class Player:
         try:
             self.error = ""
             with self._preroll_lock:
+                if not self.available or self._mpv is None:
+                    return False
                 self._preroll_gen += 1
                 gen = self._preroll_gen
+                self._notify_preroll_locked()
                 wait = max(0, min(30, int(self.preroll_secs or 0)))
                 self._set_read_ahead(max(10, wait + 5))   # a stream buffer longer than mpv's 10 s cushion must be collectable
+                with self._event_lock:
+                    self._entry_ids.clear()
+                    self._adopt_next = True
                 if wait or self._pre_paused:
                     self._mpv.pause = bool(wait)             # hold the sound until the pre-roll is collected
                     self._pre_paused = bool(wait)
-                self._mpv.play(url)
-            if wait:
-                threading.Thread(target=self._release_after, args=(gen, wait), daemon=True,
-                                 name="stream-preroll").start()
-            self._current = url
-            self._entry_ids = {entry['id'] for entry in (self._mpv.playlist or []) if 'id' in entry}
+                try:
+                    res = None
+                    if hasattr(self._mpv, "command") and callable(self._mpv.command):
+                        res = self._mpv.command("loadfile", url, "replace")
+                    else:
+                        self._mpv.play(url)
+                except Exception:
+                    if self._pre_paused:
+                        try:
+                            self._mpv.pause = False
+                        except Exception:  # noqa: BLE001
+                            pass
+                        self._pre_paused = False
+                    with self._event_lock:
+                        self._adopt_next = False
+                    raise
+                self._current = url
+                entry_id = res.get("playlist_entry_id") if isinstance(res, dict) else None
+                if entry_id is not None:
+                    with self._event_lock:
+                        self._entry_ids.add(entry_id)
+                        self._adopt_next = False
+                else:
+                    ids = {entry['id'] for entry in (self._mpv.playlist or [])
+                           if isinstance(entry, dict) and 'id' in entry}
+                    if ids:
+                        with self._event_lock:
+                            self._entry_ids.update(ids)
+                            self._adopt_next = False
+                if wait:
+                    wake = threading.Event()
+                    self._preroll_wake = wake
+                    thread = threading.Thread(target=self._release_after, args=(gen, wait, wake), daemon=True,
+                                              name="stream-preroll")
+                    self._preroll_thread = thread
+                    thread.start()
             return True
         except Exception as exc:  # noqa: BLE001
             self.error = redact_text(exc)
@@ -199,16 +346,40 @@ class Player:
             except Exception:  # noqa: BLE001
                 pass
 
-    def _release_after(self, gen: int, wait: int) -> None:
+    def _release_after(self, gen: int, wait: int, wake: threading.Event | None = None) -> None:
         """Start the sound once ``wait`` seconds of the station are collected (never longer than wait + 10 s)."""
         deadline = time.monotonic() + wait + self.PREROLL_GRACE
-        while gen == self._preroll_gen and time.monotonic() < deadline:
-            try:
-                if float(self._mpv.demuxer_cache_duration or 0) >= wait:
+        saw_active = False
+        while True:
+            sleep_for = 0.0
+            with self._preroll_lock:
+                if gen != self._preroll_gen or self._mpv is None:
+                    return
+                try:
+                    if float(self._mpv.demuxer_cache_duration or 0) >= wait:
+                        break
+                except Exception:  # noqa: BLE001 — property not there yet while the stream opens
+                    pass
+                try:
+                    idle = self._mpv.idle_active
+                    if idle is False:
+                        saw_active = True
+                    elif idle is True and saw_active:
+                        break
+                except Exception:  # noqa: BLE001
+                    pass
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
                     break
-            except Exception:  # noqa: BLE001 — property not there yet while the stream opens
-                pass
-            time.sleep(0.25)
+                step = min(0.25, remaining)
+                if self._preroll_lock is self._preroll_base_lock:
+                    self._preroll_cond.wait(step)
+                    continue
+                sleep_for = step
+            if wake is not None:
+                wake.wait(sleep_for)
+            else:
+                time.sleep(sleep_for)
         with self._preroll_lock:                  # a station started meanwhile must not be unpaused by this old one
             if gen == self._preroll_gen and self._mpv is not None:
                 try:
@@ -222,20 +393,28 @@ class Player:
         """Failure for the current playlist only; old requests cannot poison a new play."""
         if not self.available or self._mpv is None:
             return self.error
+        with self._event_lock:
+            fallback = set(self._entry_ids)
         try:
             identities = {entry['id'] for entry in (self._mpv.playlist or [])
-                          if 'id' in entry and (entry.get('current') or entry.get('playing'))} or self._entry_ids
+                          if isinstance(entry, dict) and 'id' in entry
+                          and (entry.get('current') or entry.get('playing'))} or fallback
         except Exception:
-            identities = self._entry_ids
+            identities = fallback
         with self._event_lock:
             return next((self._end_errors[key] for key in sorted(identities, reverse=True)
                          if key in self._end_errors), self.error)
 
     def stop(self) -> None:
-        self._current = ""
         with self._preroll_lock:
+            self._current = ""
+            self.error = ""
             self._preroll_gen += 1                # a pre-roll still collecting must not start the sound later
-            if self.available:
+            self._notify_preroll_locked()
+            with self._event_lock:
+                self._entry_ids.clear()
+                self._adopt_next = False
+            if self.available and self._mpv is not None:
                 try:
                     self._mpv.stop()
                     if self._pre_paused:
@@ -271,34 +450,75 @@ class Player:
         no look-ahead so it adds zero latency (unlike a normalizer)."""
         self._set_filter("meter", "@vumeter:astats=metadata=1:reset=1" if on else None)
 
-    def audio_levels(self):
-        """(left_dB, right_dB, left_peak_dB, right_peak_dB) from the meter filter, or None."""
+    @staticmethod
+    def _read_levels_node(mpv_mod, handle) -> tuple[float, float, float, float] | None:
+        MpvNode = mpv_mod.MpvNode
+        MpvFormat = mpv_mod.MpvFormat
+        out = ctypes.create_string_buffer(ctypes.sizeof(MpvNode))
+        try:
+            mpv_mod._mpv_get_property(handle, b"af-metadata/vumeter", MpvFormat.NODE, out)
+        except Exception:  # noqa: BLE001
+            return None
+        try:
+            node = ctypes.cast(out, ctypes.POINTER(MpvNode)).contents
+            node_fmt = node.format.value if hasattr(node.format, "value") else int(node.format)
+            if node_fmt != MpvFormat.NODE_MAP or not node.val.map:
+                return None
+            nmap = node.val.map.contents
+            num = nmap.num
+            if num < 0:
+                return None
+            if num == 0:
+                return (-100.0, -100.0, -100.0, -100.0)
+            if not nmap.keys or not nmap.values:
+                return None
+            found: dict[bytes, float] = {}
+            for i in range(num):
+                key = nmap.keys[i]
+                if not key or key not in _LEVEL_KEY_SET:
+                    continue
+                val_node = nmap.values[i]
+                fmt = val_node.format.value if hasattr(val_node.format, "value") else int(val_node.format)
+                if fmt == MpvFormat.STRING:
+                    raw = val_node.val.string
+                    found[key] = _parse_level(raw) if raw is not None else -100.0
+                elif fmt == MpvFormat.DOUBLE:
+                    found[key] = _parse_level(val_node.val.double)
+                elif fmt == MpvFormat.INT64:
+                    found[key] = _parse_level(val_node.val.int64)
+                else:
+                    found[key] = -100.0
+                if len(found) == len(_LEVEL_KEYS):
+                    break
+            return _levels_from_map(found, bytes_keys=True)
+        finally:
+            mpv_mod._mpv_free_node_contents(out)
+
+    def _audio_levels_unlocked(self):
         if not (self.available and self._mpv is not None):
             return None
+        mpv_mod = getattr(self, "_mpv_mod", None)
+        handle = getattr(self._mpv, "handle", None)
+        if (mpv_mod is not None and isinstance(handle, ctypes.c_void_p) and handle.value
+                and hasattr(mpv_mod, "_mpv_get_property")
+                and hasattr(mpv_mod, "_mpv_free_node_contents")
+                and hasattr(mpv_mod, "MpvNode") and hasattr(mpv_mod, "MpvFormat")):
+            return self._read_levels_node(mpv_mod, handle)
         try:
             md = self._mpv._get_property("af-metadata/vumeter")
         except Exception:  # noqa: BLE001
             return None
         if not isinstance(md, dict):
             return None
+        return _levels_from_map(md, bytes_keys=False)
 
-        def g(key: str) -> float:
-            try:
-                value = float(md.get(key, "-100"))
-                return value if math.isfinite(value) else -100.0
-            except (TypeError, ValueError):
-                return -100.0
-
-        left, right = g("lavfi.astats.1.RMS_level"), g("lavfi.astats.2.RMS_level")
-        lpk, rpk = g("lavfi.astats.1.Peak_level"), g("lavfi.astats.2.Peak_level")
-        # Missing channel metadata identifies mono; a real stereo channel may
-        # simply be silent, and must not be replaced with an Overall average.
-        if "lavfi.astats.1.RMS_level" not in md and "lavfi.astats.2.RMS_level" not in md:
-            left = right = g("lavfi.astats.Overall.RMS_level")
-            lpk = rpk = g("lavfi.astats.Overall.Peak_level")
-        elif "lavfi.astats.2.RMS_level" not in md:
-            right, rpk = left, lpk
-        return (left, right, lpk, rpk)
+    def audio_levels(self):
+        """(left_dB, right_dB, left_peak_dB, right_peak_dB) from the meter filter, or None."""
+        lock = getattr(self, "_preroll_lock", None)
+        if lock is not None:
+            with lock:
+                return self._audio_levels_unlocked()
+        return self._audio_levels_unlocked()
 
     def set_normalize(self, on: bool) -> None:
         """Toggle real-time loudness normalization (ffmpeg `dynaudnorm`) — evens volume across and
@@ -372,21 +592,37 @@ class Player:
         try:
             md = self._mpv.metadata
             if isinstance(md, dict):
-                return clean_icy_title(str(md.get("icy-title") or md.get("title") or ""))
+                raw = _decode_meta(md.get("icy-title")) or _decode_meta(md.get("title"))
+                return clean_icy_title(raw)
         except Exception:  # noqa: BLE001
             pass
         return ""
 
     def shutdown(self) -> None:
-        if self.available and self._mpv is not None:
-            try:
-                self._mpv.terminate()
-            except Exception:  # noqa: BLE001
-                pass
-            finally:
-                self.available = False
-                self._mpv = None
-                self._current = ""
-                for handle in self._dll_handles:
+        with self._preroll_lock:
+            self.available = False
+            self._current = ""
+            self._preroll_gen += 1
+            self._pre_paused = False
+            self.on_nowplaying = None
+            mpv_obj, self._mpv = self._mpv, None
+            preroll_thread, self._preroll_thread = self._preroll_thread, None
+            self._notify_preroll_locked()
+        with self._event_lock:
+            self._entry_ids.clear()
+            self._adopt_next = False
+        if preroll_thread is not None and preroll_thread is not threading.current_thread():
+            preroll_thread.join(timeout=1.0)
+        try:
+            if mpv_obj is not None:
+                try:
+                    mpv_obj.terminate()
+                except Exception:  # noqa: BLE001
+                    pass
+        finally:
+            for handle in self._dll_handles:
+                try:
                     handle.close()
-                self._dll_handles.clear()
+                except Exception:  # noqa: BLE001
+                    pass
+            self._dll_handles.clear()

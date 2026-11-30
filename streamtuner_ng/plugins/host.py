@@ -12,10 +12,11 @@ GUI (the GUI just calls it from a QThread and reads results on the UI thread).
 from __future__ import annotations
 
 import os
+import queue
 import sys
 import threading
-import queue
 import time
+import weakref
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -26,6 +27,10 @@ from ..security import MAX_ROWS, redact_text, station_rows, valid_columns, valid
 DEFAULT_TIMEOUT = 12.0
 AUTO_DISABLE_THRESHOLD = 3      # consecutive errors before we trip a plugin off
 LOG_KEEP = 500                    # per-plugin log entries kept in memory (viewable under Options)
+
+
+class _Scope:
+    """Weakref-capable identity token for a PluginHost's worker/session scope."""
 
 
 def _origin(exc: BaseException, own: str | None = None) -> str:
@@ -76,13 +81,27 @@ class _PluginWorkers:
         self.playback_lanes: dict[tuple[object, str], int] = {}
         self.regular_lane_ids: list[int] = []
         self.playback_lane_ids: list[int] = []
+        self._tracked_scopes: set[int] = set()
         self.pending = 0
+
+    def drop_scope(self, scope: object) -> None:
+        with self.lock:
+            self._tracked_scopes.discard(id(scope))
+            for key in [k for k in self.provider_lanes if k[0] is scope]:
+                del self.provider_lanes[key]
+            for key in [k for k in self.playback_lanes if k[0] is scope]:
+                del self.playback_lanes[key]
 
     def submit(self, job: _CallJob) -> bool:
         with self.lock:
             if self.pending >= self.max_pending:
                 return False
-            lane_key = (job.host._session_scope, job.cid)
+            scope = job.host._session_scope
+            scope_id = id(scope)
+            if scope_id not in self._tracked_scopes:
+                self._tracked_scopes.add(scope_id)
+                weakref.finalize(job.host, self.drop_scope, scope)
+            lane_key = (scope, job.cid)
             lanes = self.provider_lanes.setdefault(lane_key, [])
             if job.playback:
                 lane = self.playback_lanes.get(lane_key)
@@ -121,6 +140,12 @@ class _PluginWorkers:
                             if lane is None or self.lane_load[candidate] < self.lane_load[lane]:
                                 lane = candidate
                                 lanes.append(lane)
+                elif self.lane_load[lane] > 0:
+                    available = [item for item in self.regular_lane_ids if item not in lanes]
+                    if available:
+                        candidate = min(available, key=lambda item: self.lane_load[item])
+                        if self.lane_load[candidate] < self.lane_load[lane]:
+                            lane = candidate
                 if lane is None:
                     return False
             try:
@@ -185,6 +210,7 @@ class _PluginWorkers:
                     self.pending -= 1
                 job.done.set()
                 jobs.task_done()
+                job = None
 
 
 _plugin_workers = _PluginWorkers()
@@ -209,8 +235,8 @@ class PluginHost:
     def __init__(self, config: Any = None):
         self.config = config
         self._lock = threading.RLock()
-        self._calling = threading.local()                 # the method this thread is in the middle of calling
-        self._session_scope = object()
+        self._calling = threading.local()                 # legacy TLS fallback; _record takes explicit method
+        self._session_scope = _Scope()
         self._active: dict[str, int] = {}
         self._active_regular: dict[str, int] = {}
         self._active_playback: dict[str, int] = {}
@@ -234,8 +260,10 @@ class PluginHost:
         if not valid_id(cid):
             raise ValueError(f"Plugin id {str(cid)[:40]!r} is invalid: use letters, digits, '-' or '_' "
                              "(up to 64 characters)")
-        if cid in self.channels:
-            first = getattr(sys.modules.get(type(self.channels[cid]).__module__), "__file__", None)
+        with self._lock:
+            existing = self.channels.get(cid)
+        if existing is not None:
+            first = getattr(sys.modules.get(type(existing).__module__), "__file__", None)
             here = getattr(sys.modules.get(type(channel).__module__), "__file__", None)
             raise ValueError(f"Plugin id {cid!r} is already used by "
                              f"{os.path.basename(first) if first else 'another plugin'}"
@@ -245,64 +273,94 @@ class PluginHost:
             for option in channel.options_spec:
                 if isinstance(option, dict) and option.get("type") == "secret":
                     self.config.register_secret(option.get("key"))
-        self.channels[cid] = channel
-        self.health[cid] = Health(cid, status=Status.DISABLED)
-        problems: list[str] = []
-        valid_columns(getattr(channel, "extra_columns", ()), problems)
-        for problem in problems[:5]:
-            self._log(self.health[cid], "extra_columns: " + problem)
-        problems = []
-        valid_row_fields(getattr(channel, "row_fields", None), problems)
-        for problem in problems[:5]:
-            self._log(self.health[cid], "row_fields: " + problem)
-        st = self.state.setdefault(cid, {})
-        st.setdefault("enabled", channel.default_enabled())
-        st.setdefault("visible", True)
-        if cid in ("bookmarks", "local"):
-            st["enabled"] = True
+        col_problems: list[str] = []
+        valid_columns(getattr(channel, "extra_columns", ()), col_problems)
+        field_problems: list[str] = []
+        valid_row_fields(getattr(channel, "row_fields", None), field_problems)
+        with self._lock:
+            if cid in self.channels:
+                first = getattr(sys.modules.get(type(self.channels[cid]).__module__), "__file__", None)
+                here = getattr(sys.modules.get(type(channel).__module__), "__file__", None)
+                raise ValueError(f"Plugin id {cid!r} is already used by "
+                                 f"{os.path.basename(first) if first else 'another plugin'}"
+                                 f"{' (this file: ' + os.path.basename(here) + ')' if here else ''}; "
+                                 "give the plugin a different id")
+            self.channels[cid] = channel
+            h = Health(cid, status=Status.DISABLED)
+            self.health[cid] = h
+            for problem in col_problems[:5]:
+                self._log(h, "extra_columns: " + problem)
+            for problem in field_problems[:5]:
+                self._log(h, "row_fields: " + problem)
+            st = self.state.setdefault(cid, {})
+            st.setdefault("enabled", channel.default_enabled())
+            st.setdefault("visible", True)
+            if cid in ("bookmarks", "local"):
+                st["enabled"] = True
 
     def _persist_state(self) -> None:
         if self.config is not None:
             # A provider switched off by the crash budget stays off for this run only: a dead network, a laptop
             # waking up or a service down for an hour must not make it vanish from the sidebar after a restart.
-            saved = {cid: ({**entry, "enabled": True} if self.health.get(cid) is not None
-                           and self.health[cid].auto_disabled else entry)
-                     for cid, entry in self.state.items()}
+            with self._lock:
+                saved = {cid: ({**entry, "enabled": True} if self.health.get(cid) is not None
+                               and self.health[cid].auto_disabled else dict(entry))
+                         for cid, entry in self.state.items()}
             self.config.set("plugin_state", saved)
             self.config.save_settings()
 
+    def _redaction_secrets(self) -> tuple[str, ...]:
+        if self.config is None:
+            return ()
+        secrets_store = getattr(self.config, "secrets", None)
+        if secrets_store is None:
+            return ()
+        if hasattr(secrets_store, "redaction_values"):
+            return secrets_store.redaction_values()
+        cache = getattr(secrets_store, "_cache", None)
+        return tuple(cache.copy().values()) if isinstance(cache, dict) else ()
+
     # ---- enable / visible (the checkbox + menu write here) ----
     def is_enabled(self, cid: str) -> bool:
-        return bool(self.state.get(cid, {}).get("enabled", False))
+        with self._lock:
+            return bool(self.state.get(cid, {}).get("enabled", False))
 
     def is_visible(self, cid: str) -> bool:
-        return bool(self.state.get(cid, {}).get("visible", True))
+        with self._lock:
+            return bool(self.state.get(cid, {}).get("visible", True))
 
     def set_enabled(self, cid: str, on: bool) -> None:
-        self.state.setdefault(cid, {})["enabled"] = on
-        if on:  # re-arming clears the auto-disable trip
+        with self._lock:
+            self.state.setdefault(cid, {})["enabled"] = on
             h = self.health.get(cid)
-            if h:
-                h.auto_disabled = False
-                h.consecutive_errors = 0
-                h.status = Status.DISABLED
-        else:
-            if cid in self.health:
-                self.health[cid].status = Status.DISABLED
-                self.health[cid].auto_disabled = False       # switched off by hand now: that choice is saved
+            if on:  # re-arming clears the auto-disable trip
+                if h:
+                    h.auto_disabled = False
+                    h.consecutive_errors = 0
+                    h.status = Status.DISABLED
+                    h.message = ""
+            else:
+                if h:
+                    h.status = Status.DISABLED
+                    h.auto_disabled = False       # switched off by hand now: that choice is saved
+                    h.message = ""
         self._persist_state()
 
     def set_visible(self, cid: str, on: bool) -> None:
-        self.state.setdefault(cid, {})["visible"] = on
+        with self._lock:
+            self.state.setdefault(cid, {})["visible"] = on
         self._persist_state()
 
     def shown_channels(self) -> list[Channel]:
         """Channels that should appear in the sidebar: enabled AND visible AND
         not test-only."""
-        return [
-            c for cid, c in self.channels.items()
-            if self.is_enabled(cid) and self.is_visible(cid) and not c.test_only
-        ]
+        with self._lock:
+            return [
+                c for cid, c in self.channels.items()
+                if bool(self.state.get(cid, {}).get("enabled", False))
+                and bool(self.state.get(cid, {}).get("visible", True))
+                and not c.test_only
+            ]
 
     # ---- THE AIRLOCK ----
     def call(self, cid: str, method: str, *args, timeout: float = DEFAULT_TIMEOUT,
@@ -312,7 +370,8 @@ class PluginHost:
 
         ``background`` marks work nobody is waiting for (Reload all, the periodic refresh): its fetches run at
         the system's background priority and at most a few at a time, so playing music is not disturbed."""
-        channel = self.channels.get(cid)
+        with self._lock:
+            channel = self.channels.get(cid)
         if channel is None:
             return Result(Status.ERROR, message=f"no such plugin: {cid}")
         if not channel.test_only and not self.is_enabled(cid):
@@ -322,7 +381,9 @@ class PluginHost:
             return Result(Status.ERROR, message="unsupported plugin method")
         fn = getattr(channel, method, None)
         if not callable(fn):
-            return self._record(cid, Result(Status.ERROR, message=f"no method: {method}"))
+            return self._record(cid, Result(Status.ERROR, message=f"no method: {method}"), method=method)
+        if cancel_event is not None and cancel_event.is_set():
+            return self._record(cid, Result(Status.CANCELLED, message="request cancelled"), method=method)
 
         with self._lock:
             active = self._active_playback if playback else self._active_regular
@@ -360,22 +421,19 @@ class PluginHost:
         while not done.is_set():
             if external_cancel_event is not None and external_cancel_event.is_set():
                 cancel_event.set()
-                return self._record(cid, Result(Status.CANCELLED, message="request cancelled"))
+                return self._record(cid, Result(Status.CANCELLED, message="request cancelled"), method=method)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 cancel_event.set()
-                return self._record(cid, Result(Status.TIMEOUT, message=f"timed out after {timeout:.0f}s"))
+                return self._record(cid, Result(Status.TIMEOUT, message=f"timed out after {timeout:.0f}s"), method=method)
             done.wait(min(0.05, remaining))
-        if time.monotonic() >= deadline:
-            cancel_event.set()
-            return self._record(cid, Result(Status.TIMEOUT, message=f"timed out after {timeout:.0f}s"))
         if external_cancel_event is not None and external_cancel_event.is_set():
             cancel_event.set()
-            return self._record(cid, Result(Status.CANCELLED, message="request cancelled"))
+            return self._record(cid, Result(Status.CANCELLED, message="request cancelled"), method=method)
         if box.get("cancelled"):
-            return self._record(cid, Result(Status.CANCELLED, message="request cancelled"))
+            return self._record(cid, Result(Status.CANCELLED, message="request cancelled"), method=method)
         if box.get("deadline"):
-            return self._record(cid, Result(Status.TIMEOUT, message=f"timed out after {timeout:.0f}s"))
+            return self._record(cid, Result(Status.TIMEOUT, message=f"timed out after {timeout:.0f}s"), method=method)
         if "exc" in box:
             exc = box["exc"]
             message = f"{type(exc).__name__}: {exc}"
@@ -383,21 +441,23 @@ class PluginHost:
             if where:
                 message += f"  [{where}]"
             message = self.config.redact(message) if self.config is not None else redact_text(message)
-            return self._record(cid, Result(Status.ERROR, message=message[:2048]))
+            return self._record(cid, Result(Status.ERROR, message=message[:2048]), method=method)
 
         data = box.get("data")
         if method in ("update_categories", "refresh_categories", "update_streams", "refresh_streams",
                       "update_streams_page") and not isinstance(data, (list, Page)):
             data, problem = self._as_list(method, data)
             if problem:
-                return self._record(cid, Result(Status.ERROR, message=problem))
-            self._log(self.health[cid], f"{method} returned {type(box.get('data')).__name__}; "
-                                        "return a list (an empty list for nothing)")
+                return self._record(cid, Result(Status.ERROR, message=problem), method=method)
+            with self._lock:
+                self._log(self.health[cid], f"{method} returned {type(box.get('data')).__name__}; "
+                                            "return a list (an empty list for nothing)")
         if method in ("update_categories", "refresh_categories"):
             if isinstance(data, list):
                 kept = [x[:256] for x in data[:MAX_ROWS] if isinstance(x, str)]
                 if len(kept) < len(data[:MAX_ROWS]):
-                    self._log(self.health[cid], f"{len(data[:MAX_ROWS]) - len(kept)} category name(s) that are not text were dropped")
+                    with self._lock:
+                        self._log(self.health[cid], f"{len(data[:MAX_ROWS]) - len(kept)} category name(s) that are not text were dropped")
                 data = kept
             else:
                 data = []
@@ -421,7 +481,7 @@ class PluginHost:
                 if not metadata_valid:
                     message = "Plugin returned invalid page metadata"
                     message = self.config.redact(message) if self.config is not None else redact_text(message)
-                    return self._record(cid, Result(Status.ERROR, message=message))
+                    return self._record(cid, Result(Status.ERROR, message=message), method=method)
                 if has_more and next_offset is None:
                     # Explicit continuation without a cursor advances by the
                     # requested batch, then the provider's declared page size,
@@ -452,18 +512,20 @@ class PluginHost:
             notes: list[str] = []
             columns = self.columns_for(cid)
             data = station_rows(raw_rows, local=local, rejected=rejected, columns=columns, ignored=ignored, notes=notes)
-            for text in notes:                              # blanked homepages/favicons, repeated addresses: logged for authors
-                self._log(self.health[cid], text)
+            if notes or ignored:
+                with self._lock:
+                    for text in notes:                      # blanked homepages/favicons, repeated addresses: logged for authors
+                        self._log(self.health[cid], text)
+                    if ignored:
+                        self._log(self.health[cid], "row extra value(s) ignored, not declared in extra_columns: "
+                                  + ", ".join(sorted(ignored)[:8]))
             note = ""
-            if ignored:
-                self._log(self.health[cid], "row extra value(s) ignored, not declared in extra_columns: "
-                          + ", ".join(sorted(ignored)[:8]))
+            secrets = self._redaction_secrets() if (rejected or errors) else ()
             if rejected:
                 first = rejected[0]
-                note = f"{len(rejected)} row(s) rejected from {cid}: {first}"
-                note = (self.config.redact(note) if self.config is not None else redact_text(note))[:512]
+                note = redact_text(f"{len(rejected)} row(s) rejected from {cid}: {first}", secrets)[:512]
             safe_errors = tuple(
-                (self.config.redact(error[:2048]) if self.config is not None else redact_text(error[:2048]))[:512]
+                redact_text(error[:2048], secrets)[:512]
                 for error in errors[:50]
             )
             message = ""
@@ -474,19 +536,19 @@ class PluginHost:
             if safe_errors or not complete:
                 return self._record(cid, Result(Status.PARTIAL, data=data, message=message,
                                                 has_more=has_more, next_offset=next_offset,
-                                                complete=False, errors=safe_errors))
+                                                complete=False, errors=safe_errors), method=method)
             if not data:
                 return self._record(cid, Result(Status.EMPTY, data=[], message=note or "no results",
-                                                has_more=has_more, next_offset=next_offset))
+                                                has_more=has_more, next_offset=next_offset), method=method)
             return self._record(cid, Result(Status.OK, data=data, message=note, has_more=has_more,
-                                            next_offset=next_offset))
+                                            next_offset=next_offset), method=method)
         elif method == "resolve_url":
             if not isinstance(data, dict) or not valid_url(data.get("url"), local=bool(getattr(channel, "local_files", False))):
-                return self._record(cid, Result(Status.ERROR, message="Plugin returned an invalid playback URL"))
+                return self._record(cid, Result(Status.ERROR, message="Plugin returned an invalid playback URL"), method=method)
         if not data:
             # reachable but empty/None/garbage-falsey -> degraded, not an error
-            return self._record(cid, Result(Status.EMPTY, data=data if data else [], message="no results"))
-        return self._record(cid, Result(Status.OK, data=data))
+            return self._record(cid, Result(Status.EMPTY, data=data if data else [], message="no results"), method=method)
+        return self._record(cid, Result(Status.OK, data=data), method=method)
 
     @staticmethod
     def _as_list(method: str, value: Any) -> tuple[list | None, str]:
@@ -531,18 +593,33 @@ class PluginHost:
         return self.call(cid, "update_streams", category, search, **kw)
 
     # ---- health bookkeeping + crash budget ----
-    def _record(self, cid: str, result: Result) -> Result:
+    def _record(self, cid: str, result: Result, *, method: str | None = None) -> Result:
         with self._lock:
-            return self._record_locked(cid, result)
+            return self._record_locked(cid, result, method=method)
 
-    def _record_locked(self, cid: str, result: Result) -> Result:
+    def _record_locked(self, cid: str, result: Result, *, method: str | None = None) -> Result:
         h = self.health[cid]
+        channel = self.channels.get(cid)
+        test_only = bool(getattr(channel, "test_only", False))
+        manually_off = (not test_only
+                        and not self.state.get(cid, {}).get("enabled", False)
+                        and not h.auto_disabled)
+        if manually_off or h.auto_disabled:
+            if result.status in (Status.ERROR, Status.TIMEOUT):
+                h.error_count += 1
+                self._log(h, result.message)
+            elif result.message and "rejected from" in result.message:
+                self._log(h, result.message)
+            return result
+        if result.status in (Status.CANCELLED, Status.BUSY):
+            return result
         h.status = result.status
         h.message = result.message
         if result.status in (Status.ERROR, Status.TIMEOUT):
             # A station that will not start (a dead stream, a missing key) is that station's problem, not the
             # provider's: three of those in a row must not switch the whole provider off.
-            counts = getattr(self._calling, "method", None) != "resolve_url"
+            called = method if method is not None else getattr(self._calling, "method", None)
+            counts = called != "resolve_url"
             if counts:
                 h.consecutive_errors += 1
             h.error_count += 1

@@ -89,15 +89,32 @@ def user_plugin_dir(config=None) -> Path:
     return folder
 
 
+_BYTECODE_LOCK = threading.Lock()
+_BYTECODE_DEPTH = 0
+_BYTECODE_PREV = False
+
+
+def _redact(config, text: str) -> str:
+    if config is not None and hasattr(config, 'redact'):
+        return config.redact(text)
+    return redact_text(text)
+
+
 def _import_plugin(name, path=None):
     # Plugins remain plain editable source; never write bytecode into this folder
     # (including when compiled-artifact verification imports the bundled providers).
-    previous = sys.dont_write_bytecode
-    sys.dont_write_bytecode = True
+    global _BYTECODE_DEPTH, _BYTECODE_PREV
+    with _BYTECODE_LOCK:
+        if _BYTECODE_DEPTH == 0:
+            _BYTECODE_PREV = sys.dont_write_bytecode
+            sys.dont_write_bytecode = True
+        _BYTECODE_DEPTH += 1
     try:
         if path is None:
             return importlib.import_module(name)
         spec = importlib.util.spec_from_file_location(name, path)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"cannot load plugin module from {path}")
         module = importlib.util.module_from_spec(spec)
         sys.modules[name] = module
         try:
@@ -107,7 +124,10 @@ def _import_plugin(name, path=None):
             raise
         return module
     finally:
-        sys.dont_write_bytecode = previous
+        with _BYTECODE_LOCK:
+            _BYTECODE_DEPTH -= 1
+            if _BYTECODE_DEPTH == 0:
+                sys.dont_write_bytecode = _BYTECODE_PREV
 
 
 IMPORT_DEADLINE = 15.0     # seconds a plugin file may take to import and construct before it is skipped
@@ -118,16 +138,24 @@ def _import_bounded(name, path=None):
     must not keep every service, the built-in ones included, from appearing: it is abandoned on a daemon
     thread and reported, and loading goes on with the next file."""
     box: dict = {}
+    abandoned = threading.Event()
 
     def work():
         try:
-            box["module"] = _import_plugin(name, path)
+            mod = _import_plugin(name, path)
+            if abandoned.is_set():
+                if sys.modules.get(name) is mod:
+                    sys.modules.pop(name, None)
+            else:
+                box["module"] = mod
         except BaseException as exc:  # noqa: BLE001 - handed back to the caller
             box["error"] = exc
     worker = threading.Thread(target=work, name="plugin-import", daemon=True)
     worker.start()
     worker.join(IMPORT_DEADLINE)
     if worker.is_alive():
+        abandoned.set()
+        sys.modules.pop(name, None)
         raise TimeoutError(f"did not finish loading within {IMPORT_DEADLINE:g} s and was skipped")
     if "error" in box:
         raise box["error"]
@@ -141,6 +169,8 @@ def _skip_reason(path: Path) -> str | None:
         return ''
     if path.is_symlink():
         return 'skipped: it is a link, not a regular file'
+    if not path.is_file():
+        return 'skipped: it is not a regular file'
     if not path.stem.isidentifier():
         return ('skipped: the file name must be a valid Python name (letters, digits and underscores, '
                 'no hyphens or spaces), for example my_radio.py')
@@ -152,7 +182,12 @@ def load_installed_plugins(package_name) -> tuple[list[type], list[tuple[str, st
     classes, errors = [], []
     candidates = {}
     for folder in plugin_directories():
-        for path in sorted(folder.glob('*.py')):
+        try:
+            entries = sorted(folder.glob('*.py'))
+        except OSError as exc:
+            errors.append((folder.name, redact_text(f'cannot read plugin folder: {type(exc).__name__}: {exc}')))
+            continue
+        for path in entries:
             reason = _skip_reason(path)
             if reason is not None:
                 if reason:
@@ -263,9 +298,23 @@ def load_user_plugins(config) -> tuple[list[type], list[tuple[str, str]]]:
     """Load legacy profile plugins in addition to the installed plugin directory."""
     classes: list[type] = []
     errors: list[tuple[str, str]] = []
-    folder = config.dir / "plugins"  # preserve existing profile plugins as a legacy location
+    folder = Path(config.dir) / "plugins"  # preserve existing profile plugins as a legacy location
+    try:
+        resolved_folder = folder.resolve()
+        installed_dirs = {d.resolve() for d in plugin_directories()}
+    except OSError:
+        resolved_folder = None
+        installed_dirs = set()
+    if resolved_folder is not None and resolved_folder in installed_dirs:
+        return classes, errors
 
-    for path in sorted(folder.glob("*.py")):
+    try:
+        entries = sorted(folder.glob("*.py"))
+    except OSError as exc:
+        errors.append((folder.name, _redact(config, f"cannot read plugin folder: {type(exc).__name__}: {exc}")))
+        return classes, errors
+
+    for path in entries:
         reason = _skip_reason(path)
         if reason is not None:
             if reason:
@@ -279,7 +328,7 @@ def load_user_plugins(config) -> tuple[list[type], list[tuple[str, str]]]:
                         and obj.__module__ == module.__name__):
                     classes.append(obj)
         except BaseException as exc:  # noqa: BLE001 — a bad plugin file must not stop startup
-            errors.append((path.name, redact_text(f"{type(exc).__name__}: {exc}")))
+            errors.append((path.name, _redact(config, f"{type(exc).__name__}: {exc}")))
 
     return classes, errors
 
@@ -295,6 +344,6 @@ def register_user_plugins(host, config) -> tuple[int, list[tuple[str, str]]]:
             host.register(cls(config))
             count += 1
         except BaseException as exc:  # noqa: BLE001
-            errors.append((getattr(cls, "id", cls.__name__), redact_text(f"construct failed: {exc}")))
+            errors.append((getattr(cls, "id", cls.__name__), _redact(config, f"construct failed: {exc}")))
     return count, errors
 

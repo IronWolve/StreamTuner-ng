@@ -7,7 +7,7 @@ plugin auto-disables after repeated failures. (st2 had no such protection.)
 
 from __future__ import annotations
 
-import time
+import threading
 
 from ..base import Channel
 
@@ -29,11 +29,15 @@ class BrokenHang(Channel):
     title = "Broken: hangs"
     test_only = True
 
+    def __init__(self, config=None):
+        super().__init__(config)
+        self.release = threading.Event()
+
     def update_categories(self) -> list[str]:
         return ["x"]
 
     def update_streams(self, category, search=None):
-        time.sleep(999)          # never returns -> must hit the airlock timeout
+        self.release.wait(999)          # never returns until released -> must hit the airlock timeout
         return []
 
 
