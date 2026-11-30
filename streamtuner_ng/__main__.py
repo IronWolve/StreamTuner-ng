@@ -23,6 +23,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--gui-smoke", action="store_true", help="include isolated offscreen Qt checks in --selftest")
     ap.add_argument("--engine-check", action="store_true", help="initialize the audio engine with null output in --selftest")
     ap.add_argument("--selftest-report", metavar="FILE", help="write the selftest result as JSON")
+    ap.add_argument("urls", nargs="*", help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
     if (args.network or args.gui_smoke or args.engine_check or args.selftest_report) and not args.selftest:
         ap.error("verification options require --selftest")

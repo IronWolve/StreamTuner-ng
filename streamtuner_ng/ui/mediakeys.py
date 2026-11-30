@@ -2,10 +2,10 @@
 minimized or unfocused.
 
 On **Windows** this grabs the dedicated media virtual-keys with `RegisterHotKey` (dependency-free,
-via `ctypes`) and routes the resulting `WM_HOTKEY` messages through a Qt native event filter. On
-every other platform `install()` is a graceful no-op and returns False — the focused-window
-`QShortcut`s in the main window still handle the keys while the app is focused (Linux desktops
-route media keys to MPRIS, which is a possible future addition).
+via `ctypes`) on a tiny hidden hotkey-sink widget whose `nativeEvent` receives only `WM_HOTKEY`
+(avoiding an app-wide native event filter on every mouse/paint/timer message). On every other
+platform `install()` is a graceful no-op and returns False — the focused-window `QShortcut`s in
+the main window still handle the keys while the app is focused.
 
 No extra dependencies: only `ctypes` (stdlib) and Qt, both already required.
 """
@@ -15,7 +15,7 @@ from __future__ import annotations
 import ctypes
 import sys
 
-from PySide6.QtCore import QAbstractNativeEventFilter
+from PySide6.QtCore import QAbstractNativeEventFilter, Qt, QTimer
 
 # Windows virtual-key codes for the dedicated media keys.
 _VK_MEDIA = [
@@ -55,14 +55,42 @@ class MediaKeys(QAbstractNativeEventFilter):
         self._handlers = handlers
         self._ids: dict[int, str] = {}      # RegisterHotKey id -> action name
         self._hwnd = 0
+        self._sink = None
         self._installed = False
 
+    def _create_sink(self):
+        from PySide6.QtWidgets import QWidget
+
+        owner = self
+
+        class _HotkeySink(QWidget):
+            def __init__(self):
+                super().__init__()
+                self.setWindowFlag(Qt.Tool, True)
+                self.setAttribute(Qt.WA_DontShowOnScreen, True)
+                self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+                self.setAttribute(Qt.WA_QuitOnClose, False)
+
+            def nativeEvent(self, eventType, message):
+                return owner.nativeEventFilter(eventType, message)
+
+        return _HotkeySink()
+
     def install(self, hwnd: int) -> bool:
-        """Grab the media keys for window `hwnd` (the app's HWND). Returns True if at least one
-        key was registered. Safe to call on any platform — a non-Windows host just returns False."""
+        """Grab the media keys on a dedicated hidden hotkey sink (Windows only). Returns True if at
+        least one key was registered. Safe to call on any platform — non-Windows returns False."""
         if sys.platform != "win32" or not hwnd:
             return False
+        if self._installed or self._ids or self._sink is not None:
+            self.uninstall()
+        registered: list[int] = []
+        sink = None
+        target_hwnd = 0
+        user32 = None
         try:
+            from PySide6.QtWidgets import QApplication
+            if QApplication.instance() is None:
+                return False
             user32 = ctypes.windll.user32
             # Pin argtypes: HWND is a 64-bit pointer — without c_void_p, ctypes' default c_int
             # truncates it on x64 and the registration silently targets the wrong window.
@@ -70,37 +98,73 @@ class MediaKeys(QAbstractNativeEventFilter):
             user32.RegisterHotKey.restype = ctypes.c_int
             user32.UnregisterHotKey.argtypes = [ctypes.c_void_p, ctypes.c_int]
             user32.UnregisterHotKey.restype = ctypes.c_int
-            self._hwnd = int(hwnd)
+            sink = self._create_sink()
+            target_hwnd = int(sink.winId())
+            if not target_hwnd:
+                raise RuntimeError("hotkey sink has no native window handle")
             for i, (name, vk) in enumerate(_VK_MEDIA):
                 if name not in self._handlers:
                     continue
                 hid = _HOTKEY_BASE + i
-                if user32.RegisterHotKey(self._hwnd, hid, _MOD_NOREPEAT, vk):
+                if user32.RegisterHotKey(target_hwnd, hid, _MOD_NOREPEAT, vk):
                     self._ids[hid] = name
-            if self._ids:
-                from PySide6.QtWidgets import QApplication
-                QApplication.instance().installNativeEventFilter(self)
-                self._installed = True
+                    registered.append(hid)
+            if not self._ids:
+                sink.close()
+                sink.deleteLater()
+                return False
+            self._sink = sink
+            self._hwnd = target_hwnd
+            self._installed = True
         except Exception:  # noqa: BLE001 — registration is best-effort; never block startup
+            if user32 is not None and target_hwnd:
+                for hid in registered:
+                    try:
+                        user32.UnregisterHotKey(target_hwnd, hid)
+                    except Exception:  # noqa: BLE001
+                        pass
+            self._ids.clear()
+            self._hwnd = 0
+            self._installed = False
+            if sink is not None:
+                try:
+                    sink.close()
+                    sink.deleteLater()
+                except Exception:  # noqa: BLE001
+                    pass
+            self._sink = None
             return False
         return self._installed
 
     def uninstall(self) -> None:
         """Release the global media-key grab (call on app quit). No-op if not installed."""
+        if not self._installed and not self._ids and self._sink is None:
+            return
+        try:
+            if self._ids and self._hwnd:
+                user32 = ctypes.windll.user32
+                for hid in list(self._ids):
+                    user32.UnregisterHotKey(self._hwnd, hid)
+        except Exception:  # noqa: BLE001
+            pass
+        sink, self._sink = self._sink, None
+        if sink is not None:
+            try:
+                sink.close()
+                sink.deleteLater()
+            except Exception:  # noqa: BLE001
+                pass
+        self._ids.clear()
+        self._hwnd = 0
+        self._installed = False
+
+    def _dispatch(self, fn) -> None:
         if not self._installed:
             return
         try:
-            user32 = ctypes.windll.user32
-            for hid in self._ids:
-                user32.UnregisterHotKey(self._hwnd, hid)
-            from PySide6.QtWidgets import QApplication
-            inst = QApplication.instance()
-            if inst is not None:
-                inst.removeNativeEventFilter(self)
+            fn()
         except Exception:  # noqa: BLE001
             pass
-        self._ids.clear()
-        self._installed = False
 
     def nativeEventFilter(self, eventType, message):
         # PySide6 contract: return (handled: bool, result: int).
@@ -114,10 +178,10 @@ class MediaKeys(QAbstractNativeEventFilter):
                     msg = _MSG.from_address(int(message))
                 except (TypeError, ValueError):
                     return False, 0
-                if msg.message == _WM_HOTKEY:
+                if msg.message == _WM_HOTKEY and int(msg.hwnd or 0) == self._hwnd:
                     name = self._ids.get(int(msg.wParam or 0))
                     fn = self._handlers.get(name) if name else None
                     if fn is not None:
-                        fn()
+                        QTimer.singleShot(0, lambda f=fn: self._dispatch(f))
                         return True, 0
         return False, 0

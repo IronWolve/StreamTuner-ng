@@ -6,6 +6,7 @@ default — a logo doesn't read at tray size). Returns None when no tray host is
 
 from __future__ import annotations
 
+import functools
 import time
 
 from PySide6.QtCore import QPointF, QRectF, Qt
@@ -26,6 +27,7 @@ MUTED_EMOJI = "🔇"            # the tray icon and the Mute entry show this whi
 UNMUTED_EMOJI = "🔊"
 
 
+@functools.lru_cache(maxsize=32)
 def emoji_icon(emoji: str, size: int = 64) -> QIcon:
     """Render an emoji glyph to a QIcon — sharp at tray size, unlike a shrunk logo."""
     pm = QPixmap(size, size)
@@ -33,7 +35,7 @@ def emoji_icon(emoji: str, size: int = 64) -> QIcon:
     p = QPainter(pm)
     p.setRenderHint(QPainter.Antialiasing)
     f = p.font()
-    f.setPointSizeF(size * 0.72)
+    f.setPixelSize(max(1, round(size * 0.72)))
     p.setFont(f)
     p.drawText(pm.rect(), Qt.AlignCenter, emoji)
     p.end()
@@ -56,9 +58,10 @@ def _star(cx: float, cy: float, r: float) -> QPolygonF:
     return QPolygonF(points)
 
 
-def _menu_icon(name: str, color: str, ratio: float, size: int = 16) -> QIcon:
+@functools.lru_cache(maxsize=64)
+def _menu_icon_cached(name: str, color: str, ratio: float, size: int = 16) -> QIcon:
     """Thin outline icons (drawn here, in a 24-unit grid with round ends) at the menu's screen pixel density."""
-    pixmap = QPixmap(round(size * ratio), round(size * ratio))
+    pixmap = QPixmap(max(1, round(size * ratio)), max(1, round(size * ratio)))
     pixmap.setDevicePixelRatio(ratio)
     pixmap.fill(Qt.transparent)
     painter = QPainter(pixmap)
@@ -112,6 +115,20 @@ def _menu_icon(name: str, color: str, ratio: float, size: int = 16) -> QIcon:
     return icon
 
 
+def _menu_icon(name: str, color: str, ratio: float, size: int = 16) -> QIcon:
+    return _menu_icon_cached(name, color, round(max(1.0, float(ratio)), 2), int(size))
+
+
+def clear_caches() -> None:
+    """Release cached tray QIcons before QApplication tears down."""
+    emoji_icon.cache_clear()
+    _menu_icon_cached.cache_clear()
+
+
+def _escape_mnemonic(text: str) -> str:
+    return str(text).replace("&", "&&")
+
+
 HEADER_WIDTH = 286             # the header block is this wide (px) where Qt draws the menu: 300 with its padding and border
 WRAP_CHARS = 42                # and the title wraps at about this many characters where it is plain text
 TITLE_LINES = 3
@@ -131,7 +148,11 @@ def compose_header(playing: bool, song: str, station: str, service: str, bitrate
     """(title, subtitle, info) for the top block of the tray menu."""
     if not playing:
         return "Not playing", "Pick a station to start", ""
-    quality = " ".join(part for part in (f"{int(bitrate)}k" if bitrate else "", str(codec or "").upper()) if part)
+    try:
+        br = int(bitrate) if bitrate else 0
+    except (TypeError, ValueError):
+        br = 0
+    quality = " ".join(part for part in (f"{br}k" if br > 0 else "", str(codec or "").upper()) if part)
     if song:
         return song, station, " · ".join(part for part in (quality, service) if part)
     return station or "Playing", service, quality
@@ -163,17 +184,30 @@ class _HeaderBlock(QWidget):
             label.setFont(small)
 
     def set_text(self, title: str, subtitle: str, info: str) -> None:
-        self.title.setText(title)
-        self.subtitle.setText(subtitle)
-        self.subtitle.setVisible(bool(subtitle))
-        self.info.setText(info)
-        self.info.setVisible(bool(info))
+        capped_title = " ".join(wrap_title(title, width=WRAP_CHARS, lines=TITLE_LINES)) if title else ""
+        capped_sub = " ".join(wrap_title(subtitle, width=WRAP_CHARS, lines=2)) if subtitle else ""
+        capped_info = " ".join(wrap_title(info, width=WRAP_CHARS, lines=1)) if info else ""
+        if self.title.text() != capped_title:
+            self.title.setText(capped_title)
+        if self.subtitle.text() != capped_sub:
+            self.subtitle.setText(capped_sub)
+        self.subtitle.setVisible(bool(capped_sub))
+        if self.info.text() != capped_info:
+            self.info.setText(capped_info)
+        self.info.setVisible(bool(capped_info))
         self.adjustSize()
 
     def set_colors(self, strong: str, muted: str) -> None:
         self.title.setStyleSheet(f"background: transparent; color: {strong};")
         for label in (self.subtitle, self.info):
             label.setStyleSheet(f"background: transparent; color: {muted};")
+
+
+def _style_card_menu(m: QMenu) -> None:
+    """Frameless/translucent card styling so rounded corners stay crisp on Windows."""
+    m.setWindowFlag(Qt.FramelessWindowHint, True)
+    m.setWindowFlag(Qt.NoDropShadowWindowHint, True)
+    m.setAttribute(Qt.WA_TranslucentBackground, True)
 
 
 def build_tray(window, host, player, rich: bool | None = None):
@@ -188,11 +222,9 @@ def build_tray(window, host, player, rich: bool | None = None):
 
     tray = QSystemTrayIcon(tray_icon(window.config), window)
     tray.setToolTip("StreamTuner-ng")
-    menu = QMenu()
+    menu = QMenu(window)
     if rich:                                           # a rounded card: the window behind the corners is see-through
-        menu.setWindowFlag(Qt.FramelessWindowHint, True)
-        menu.setWindowFlag(Qt.NoDropShadowWindowHint, True)
-        menu.setAttribute(Qt.WA_TranslucentBackground, True)
+        _style_card_menu(menu)
 
     header_lines: list = []
     header_block = None
@@ -209,27 +241,46 @@ def build_tray(window, host, player, rich: bool | None = None):
             header_lines.append(line)
     menu.addSeparator()
 
-    play_action = menu.addAction("Play", lambda: window._toggle_play())   # no "checked" argument: it would read as Stop
+    colors: dict = {}
+    state: dict = {"playing": False, "can_resume": False, "is_fav": False, "visible": True, "muted": False}
+    icon_keys: dict[str, tuple] = {}
+
+    _plain_toggle = lambda: window._toggle_play()      # noqa: E731 — no "checked" argument: it would read as Stop
+
+    def _on_play() -> None:
+        if not state["playing"] and state["can_resume"] and hasattr(window, "_play_last_or_selected"):
+            window._play_last_or_selected()
+            return
+        _plain_toggle()
+
+    play_action = menu.addAction("Play", _on_play)
     mute_action = menu.addAction("Mute", lambda: window._toggle_mute())
     menu.addSeparator()
     fav_now_action = menu.addAction("Favorite this station", lambda: window._toggle_playing_favourite())
     fav_menu = menu.addMenu("Favorites")
+    if rich:
+        _style_card_menu(fav_menu)
     bm = host.channels.get("bookmarks")
+    last_favs: list | None = None
 
     def rebuild_favorites() -> None:
+        nonlocal last_favs
+        rows = [dict(row) for row in (list(getattr(bm, "favourite", ()) or ())[:25] if bm else [])]
+        if rows == last_favs and fav_menu.actions():
+            return
+        last_favs = rows
         fav_menu.clear()
-        rows = list(getattr(bm, "favourite", ()) or ())[:25] if bm else []
         if not rows:
             fav_menu.addAction("(none yet)").setEnabled(False)
             return
-        for row in rows:
-            snapshot = dict(row)
-            fav_menu.addAction(snapshot.get("title", "?"),
+        for snapshot in rows:
+            fav_menu.addAction(_escape_mnemonic(snapshot.get("title", "?")),
                                lambda _=False, r=snapshot: window._play_row(r))
 
-    # The menu is a view of mutable Favorites data. Refresh immediately before it opens so
-    # additions/removals made after startup are reflected without rebuilding the tray icon.
+    # The menu is a view of mutable Favorites data. Refresh on both submenu and root menu open
+    # so desktop hosts that do not emit submenu AboutToShow (e.g. Linux DBusMenu) stay fresh.
     fav_menu.aboutToShow.connect(rebuild_favorites)
+    menu.aboutToShow.connect(rebuild_favorites)
     rebuild_favorites()
 
     menu.addSeparator()
@@ -239,15 +290,19 @@ def build_tray(window, host, player, rich: bool | None = None):
     menu.addSeparator()
     quit_action = menu.addAction("Quit", window._quit)
 
-    colors: dict = {}
-    state: dict = {"playing": False, "can_resume": False, "is_fav": False, "visible": True, "muted": False}
-
     def sync_mute(muted: bool) -> None:
-        state["muted"] = bool(muted)
-        mute_action.setText("Unmute" if muted else "Mute")
-        ratio = menu.devicePixelRatioF()
-        mute_action.setIcon(_menu_icon("volume-off", colors.get("red", "#ef7771"), ratio) if muted
-                            else _menu_icon("volume", colors.get("fg", "#dddddd"), ratio))
+        muted = bool(muted)
+        state["muted"] = muted
+        label = "Unmute" if muted else "Mute"
+        if mute_action.text() != label:
+            mute_action.setText(label)
+        ratio = round(max(1.0, float(menu.devicePixelRatioF())), 2)
+        key = ("volume-off" if muted else "volume",
+               colors.get("red", "#ef7771") if muted else colors.get("fg", "#dddddd"),
+               ratio)
+        if icon_keys.get("mute") != key:
+            icon_keys["mute"] = key
+            mute_action.setIcon(_menu_icon(*key))
 
     def apply_state(new: dict | None = None) -> None:
         """Show the window's current facts in the menu: the header, Play or Stop, the favourite entry, Show or Hide."""
@@ -260,16 +315,31 @@ def build_tray(window, host, player, rich: bool | None = None):
             lines = [*wrap_title(title)[:TITLE_LINES], subtitle, info]
             lines = [line for line in lines if line]
             for slot, action in enumerate(header_lines):
-                text = lines[slot] if slot < len(lines) else ""
-                action.setText(text)
-                action.setVisible(bool(text))
+                text = _escape_mnemonic(lines[slot]) if slot < len(lines) else ""
+                if action.text() != text:
+                    action.setText(text)
+                visible = bool(text)
+                if action.isVisible() != visible:
+                    action.setVisible(visible)
         playing = state["playing"]
-        play_action.setText("Stop" if playing else ("Play last station" if state["can_resume"] else "Play"))
-        play_action.setIcon(_menu_icon("stop" if playing else "play", colors.get("red" if playing else "green", "#888888"),
-                                       menu.devicePixelRatioF()))
-        fav_now_action.setVisible(playing)
-        fav_now_action.setText("Remove favorite" if state["is_fav"] else "Favorite this station")
-        show_action.setText(f"{'Hide' if state['visible'] else 'Show'} {APP_NAME}")
+        play_label = "Stop" if playing else ("Play last station" if state["can_resume"] else "Play")
+        if play_action.text() != play_label:
+            play_action.setText(play_label)
+        ratio = round(max(1.0, float(menu.devicePixelRatioF())), 2)
+        play_key = ("stop" if playing else "play",
+                    colors.get("red" if playing else "green", "#888888"),
+                    ratio)
+        if icon_keys.get("play") != play_key:
+            icon_keys["play"] = play_key
+            play_action.setIcon(_menu_icon(*play_key))
+        if fav_now_action.isVisible() != playing:
+            fav_now_action.setVisible(playing)
+        fav_label = "Remove favorite" if state["is_fav"] else "Favorite this station"
+        if fav_now_action.text() != fav_label:
+            fav_now_action.setText(fav_label)
+        show_label = f"{'Hide' if state['visible'] else 'Show'} {APP_NAME}"
+        if show_action.text() != show_label:
+            show_action.setText(show_label)
         sync_mute(state["muted"])
 
     def refresh_colors() -> None:
@@ -278,8 +348,10 @@ def build_tray(window, host, player, rich: bool | None = None):
         palette = QApplication.palette()
         foreground = palette.color(QPalette.WindowText)
         background = palette.color(QPalette.Base)
-        ratio = menu.devicePixelRatioF()
-        key = (foreground.rgba(), background.rgba(), ratio)
+        accent_bg = palette.color(QPalette.Highlight)
+        accent_fg = palette.color(QPalette.HighlightedText)
+        ratio = round(max(1.0, float(menu.devicePixelRatioF())), 2)
+        key = (foreground.rgba(), background.rgba(), accent_bg.rgba(), accent_fg.rgba(), ratio)
         if getattr(menu, "_color_key", None) == key:
             return
         menu._color_key = key
@@ -287,7 +359,6 @@ def build_tray(window, host, player, rich: bool | None = None):
         green, red, gold, blue = (("#65dc9b", "#ef7771", "#edc064", "#81baff") if dark else
                                  ("#177448", "#b6312c", "#896009", "#2166a4"))
         colors.update(green=green, red=red, blue=blue, fg=foreground.name())
-        accent_bg = palette.color(QPalette.Highlight)
         edge = QColor(background)
         edge.setRed((background.red() * 3 + foreground.red()) // 4 if dark else (background.red() * 4 + foreground.red()) // 5)
         edge.setGreen((background.green() * 3 + foreground.green()) // 4 if dark else (background.green() * 4 + foreground.green()) // 5)
@@ -298,9 +369,9 @@ def build_tray(window, host, player, rich: bool | None = None):
             f"QMenu {{ background: {background.name()}; border: 1px solid {edge.name()}; border-radius: 10px; "
             f"padding: 8px 6px; font-size: 13px; }}"
             f"QMenu::item {{ padding: 5px 14px 5px 8px; border-radius: 6px; margin: 0; background: transparent; }}"
-            f"QMenu::item:selected {{ background: {accent_bg.name()}; color: {palette.color(QPalette.HighlightedText).name()}; }}"
+            f"QMenu::item:selected {{ background: {accent_bg.name()}; color: {accent_fg.name()}; }}"
             f"QMenu::item:default {{ color: {blue}; font-weight: normal; }}"
-            f"QMenu::item:default:selected {{ color: {palette.color(QPalette.HighlightedText).name()}; }}"
+            f"QMenu::item:default:selected {{ color: {accent_fg.name()}; }}"
             f"QMenu::item:disabled {{ color: rgba({quiet.red()},{quiet.green()},{quiet.blue()},{quiet.alpha()}); }}"
             f"QMenu::separator {{ height: 1px; background: {edge.name()}; margin: 6px 8px; }}"
             f"QMenu::icon {{ padding-left: 4px; }}"
@@ -324,7 +395,7 @@ def build_tray(window, host, player, rich: bool | None = None):
     menu.header_lines = header_lines
     menu.header_block = header_block
     menu.aboutToShow.connect(refresh_colors)
-    menu.aboutToShow.connect(lambda: window._refresh_tray_menu())
+    menu.aboutToShow.connect(lambda: window._refresh_tray_menu() if hasattr(window, "_refresh_tray_menu") else None)
     refresh_colors()
     tray.setContextMenu(menu)
 

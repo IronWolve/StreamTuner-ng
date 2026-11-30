@@ -21,6 +21,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 MARKER = "X-StreamTuner-Managed=true"
@@ -36,10 +37,15 @@ THUMB_SIZE = 256
 THUMBNAILER_NAME = "{app_id}-appimage.thumbnailer"
 THUMBNAILER_NOTE = "# Managed by StreamTuner-ng: shows its icon on its AppImage file (desktop_integration)."
 # Reads argv[1] (the AppImage) and writes the appended icon to argv[2]; exits 1 for any AppImage without it.
-THUMBNAILER_PY = ("import sys,struct;f=open(sys.argv[1],'rb');f.seek(-12,2);t=f.read(12);"
-                  "n=struct.unpack('>I',t[:4])[0] if t[4:]==b'STNGICN1' else 0;(0<n<8388608) or sys.exit(1);"
-                  "f.seek(-12-n,2);d=f.read(n);d[:4]==bytes([137])+b'PNG' or sys.exit(1);"
-                  "open(sys.argv[2],'wb').write(d)")
+# Must remain free of double quotes, percent signs, and newlines so Exec="..." %i %o stays valid INI.
+THUMBNAILER_PY = (
+    "with open(__import__('sys').argv[1],'rb') as f:"
+    "s=f.seek(0,2);t=f.read(12) if s>=12 and f.seek(s-12)>=0 else b'';"
+    "n=__import__('struct').unpack('>I',t[:4])[0] if len(t)==12 and t[4:]==b'STNGICN1' else 0;"
+    "d=f.read(n) if 0<n<8388608 and s>=12+n and f.seek(s-12-n)>=0 else b'';"
+    "len(d)==n and d[:4]==bytes([137])+b'PNG' or __import__('sys').exit(1);"
+    "__import__('pathlib').Path(__import__('sys').argv[2]).write_bytes(d)"
+)
 
 
 def data_home() -> Path:
@@ -59,7 +65,7 @@ def entry_text(appimage: str, name: str, app_id: str, icon_stamp: str = "") -> s
     if quoted is None:
         return None
     lines = ["[Desktop Entry]", "Type=Application", f"Name={name}", "GenericName=Internet Radio",
-             "Comment=Browse, search and play internet radio stations", f"Exec={quoted} %U",
+             "Comment=Browse, search and play internet radio stations", f"Exec={quoted}",
              f"TryExec={appimage}", f"Icon={app_id}", "Terminal=false",
              "Categories=AudioVideo;Audio;Player;Network;", "Keywords=radio;stream;shoutcast;icecast;music;",
              MARKER]
@@ -68,13 +74,8 @@ def entry_text(appimage: str, name: str, app_id: str, icon_stamp: str = "") -> s
     return "\n".join(lines) + "\n"
 
 
-def scaled_png(source: str | os.PathLike, size: int) -> bytes:
-    """The picture at ``source`` scaled to size x size, as PNG bytes."""
+def _scale_image_png(image, size: int) -> bytes:
     from PySide6.QtCore import QBuffer, QByteArray, QIODevice, Qt
-    from PySide6.QtGui import QImage
-    image = QImage(str(source))
-    if image.isNull():
-        raise OSError(f"icon unreadable: {source}")
     scaled = image.scaled(size, size, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
     data, buffer = QByteArray(), QBuffer()
     buffer.setBuffer(data)
@@ -82,6 +83,15 @@ def scaled_png(source: str | os.PathLike, size: int) -> bytes:
     scaled.save(buffer, "PNG")
     buffer.close()
     return bytes(data)
+
+
+def scaled_png(source: str | os.PathLike, size: int) -> bytes:
+    """The picture at ``source`` scaled to size x size, as PNG bytes."""
+    from PySide6.QtGui import QImage
+    image = QImage(str(source))
+    if image.isNull():
+        raise OSError(f"icon unreadable: {source}")
+    return _scale_image_png(image, size)
 
 
 def icon_footer(png: bytes) -> bytes:
@@ -93,18 +103,21 @@ def read_icon_footer(path: str | os.PathLike) -> bytes | None:
     """The icon appended to the file at ``path``, or None when it has none."""
     try:
         with open(path, "rb") as handle:
-            handle.seek(-ICON_FOOTER, os.SEEK_END)
+            size = handle.seek(0, os.SEEK_END)
+            if size < ICON_FOOTER:
+                return None
+            handle.seek(size - ICON_FOOTER)
             tail = handle.read(ICON_FOOTER)
-            if tail[4:] != ICON_MAGIC:
+            if len(tail) != ICON_FOOTER or tail[4:] != ICON_MAGIC:
                 return None
             length = struct.unpack(">I", tail[:4])[0]
-            if not 0 < length < 8 * 1024 * 1024:
+            if not (0 < length < 8 * 1024 * 1024) or size < ICON_FOOTER + length:
                 return None
-            handle.seek(-ICON_FOOTER - length, os.SEEK_END)
+            handle.seek(size - ICON_FOOTER - length)
             png = handle.read(length)
     except OSError:
         return None
-    return png if png.startswith(b"\x89PNG") else None
+    return png if len(png) == length and png.startswith(b"\x89PNG") else None
 
 
 def thumbnailer_text() -> str:
@@ -116,7 +129,7 @@ def _forget_failed_thumbnails(appimage: str) -> None:
     """A thumbnail that failed before is not retried; drop any such record for this file."""
     cache = os.environ.get("XDG_CACHE_HOME", "")
     root = Path(cache) if cache and os.path.isabs(cache) else Path.home() / ".cache"
-    name = hashlib.md5(Path(appimage).as_uri().encode()).hexdigest() + ".png"
+    name = hashlib.md5(Path(os.path.abspath(appimage)).as_uri().encode()).hexdigest() + ".png"
     for record in (root / "thumbnails" / "fail").glob(f"*/{name}"):
         try:
             record.unlink()
@@ -131,6 +144,8 @@ def install_thumbnailer(appimage: str, home: Path, app_id: str) -> str:
     target = home / "thumbnailers" / THUMBNAILER_NAME.format(app_id=app_id)
     text = thumbnailer_text()
     try:
+        if target.is_symlink():
+            return "failed: refusing to overwrite symlinked thumbnailer"
         if target.is_file():
             current = target.read_text(encoding="utf-8", errors="replace")
             if THUMBNAILER_NOTE not in current:
@@ -148,23 +163,46 @@ def install_thumbnailer(appimage: str, home: Path, app_id: str) -> str:
 
 
 def _write(path: Path, data: bytes) -> None:
+    if path.is_symlink():
+        raise OSError(f"refusing to overwrite symlink: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_name("." + path.name + ".tmp")
-    temp.write_bytes(data)
-    os.chmod(temp, 0o644)
-    os.replace(temp, path)
+    fd, tmp_name = tempfile.mkstemp(prefix="." + path.name + ".", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            fd = -1
+            handle.write(data)
+        os.chmod(tmp_path, 0o644)
+        if path.is_symlink():
+            raise OSError(f"refusing to overwrite symlink: {path}")
+        os.replace(tmp_path, path)
+    except BaseException:
+        if fd >= 0:
+            os.close(fd)
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def _icons(home: Path, source: Path, app_id: str, force: bool) -> int:
     """Write the icon at each size that is missing (all of them when ``force``); returns how many."""
-    written = 0
+    needed: list[tuple[int, Path]] = []
     for size in SIZES:
         target = home / "icons" / "hicolor" / f"{size}x{size}" / "apps" / f"{app_id}.png"
-        if not force and target.is_file() and target.stat().st_size > 0:
+        if not force and not target.is_symlink() and target.is_file() and target.stat().st_size > 0:
             continue
-        _write(target, scaled_png(source, size))
-        written += 1
-    return written
+        needed.append((size, target))
+    if not needed:
+        return 0
+    from PySide6.QtGui import QImage
+    image = QImage(str(source))
+    if image.isNull():
+        raise OSError(f"icon unreadable: {source}")
+    for size, target in needed:
+        _write(target, _scale_image_png(image, size))
+    return len(needed)
 
 
 def _bundle_dirs(env: dict) -> list[str]:
@@ -204,6 +242,8 @@ def mark_file(appimage: str, icon: Path, app_id: str) -> str:
     try:
         info = subprocess.run([gio, "info", "-a", "metadata::custom-icon", appimage],
                               capture_output=True, text=True, timeout=8, env=env)
+        if info.returncode != 0:
+            return "failed: " + (info.stderr.strip()[:80] or f"gio info exited {info.returncode}")
         current = ""
         for line in info.stdout.splitlines():
             if "metadata::custom-icon:" in line:
@@ -239,6 +279,8 @@ def integrate(appimage: str | None, icon_source: str | os.PathLike, *, name: str
     base = Path(home) if home else data_home()
     entry = base / "applications" / f"{app_id}.desktop"
     try:
+        if entry.is_symlink():
+            return "failed: refusing to overwrite symlinked desktop entry"
         if entry.is_file():
             current = entry.read_text(encoding="utf-8", errors="replace")
             if MARKER not in current:
@@ -291,7 +333,9 @@ def tidy(app_id: str, *, appimage: str | None, enabled: bool, home: str | os.Pat
     base = Path(home) if home else data_home()
     entry = base / "applications" / f"{app_id}.desktop"
     try:
-        current = entry.read_text(encoding="utf-8", errors="replace") if entry.is_file() else ""
+        if entry.is_symlink() or not entry.is_file():
+            return "unchanged"
+        current = entry.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return "unchanged"
     if MARKER not in current:
@@ -305,8 +349,13 @@ def tidy(app_id: str, *, appimage: str | None, enabled: bool, home: str | os.Pat
     paths = [entry, thumbnailer] + [base / "icons" / "hicolor" / f"{s}x{s}" / "apps" / f"{app_id}.png" for s in SIZES]
     for path in paths:
         try:
-            if path == thumbnailer and THUMBNAILER_NOTE not in path.read_text(encoding="utf-8", errors="replace"):
-                continue                                     # a thumbnailer of the user's own
+            if path.is_symlink():
+                continue
+            if path == thumbnailer:
+                if not path.is_file():
+                    continue
+                if THUMBNAILER_NOTE not in path.read_text(encoding="utf-8", errors="replace"):
+                    continue                                     # a thumbnailer of the user's own
             path.unlink()
             removed.append(path.name)
         except OSError:

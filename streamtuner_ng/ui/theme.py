@@ -4,6 +4,7 @@ plus the colored health-dot icons used in the sidebar and Options.
 
 from __future__ import annotations
 
+import functools
 import os
 
 from PySide6.QtCore import QRect, Qt
@@ -57,8 +58,8 @@ def _selection_text(on, text: str) -> str:
 
 
 def _contrast(c) -> str:
-    """'black' or 'white' — whichever reads on a given background color."""
-    return "black" if _luminance(c) > 0.55 else "white"
+    """'black' or 'white' — whichever has higher WCAG contrast on ``c``."""
+    return "black" if ratio((0, 0, 0), c) >= ratio((255, 255, 255), c) else "white"
 
 
 def _mk(bg, text, accent, on, on_text, dark):
@@ -137,17 +138,27 @@ THEME_LABELS: dict[str, str] = {
 # available; palette IDs are distinct so saved user themes are preserved.
 from .color_palettes import COLOR_PALETTES
 
+COLOR_PALETTE_IDS: frozenset[str] = frozenset(p["id"] for p in COLOR_PALETTES)
+
 
 def _from_hex(value):
     return tuple(int(value[i:i + 2], 16) for i in (1, 3, 5))
 
 
 for _color in COLOR_PALETTES:
-    _bg, _fg = _from_hex(_color['bg']), _from_hex(_color['fg'])
+    _bg, _fg, _panel = _from_hex(_color['bg']), _from_hex(_color['fg']), _from_hex(_color['panel'])
     _on = _mix(_bg, _fg, 0.22)
+    if ratio(_on, _panel) < 1.35:
+        for _step in (0.25, 0.30, 0.35, 0.40, 0.45):
+            _cand = _mix(_panel, _fg, _step)
+            if ratio(_cand, _panel) >= 1.35:
+                _on = _cand
+                break
+        else:
+            _on = _mix(_panel, _fg, 0.45)
     _palette = _mk(_bg, _fg, _from_hex(_color['accent']), _on,
                    _selection_text(_on, _color['fg']), _color['dark'])
-    _palette.update(panel=_from_hex(_color['panel']), panel2=_from_hex(_color['bar']),
+    _palette.update(panel=_panel, panel2=_from_hex(_color['bar']),
                     groove=_from_hex(_color['rule']), scroll=_from_hex(_color['rule']),
                     scroll_hi=_from_hex(_color['dim']))
     THEMES[_color['id']] = _palette
@@ -281,10 +292,100 @@ def _ensure_theme_template(folder) -> None:
         pass
 
 
+_MAX_THEME_BYTES = 65536
+
+
+def _read_regular_theme_json(path) -> dict:
+    """Read and parse a regular, non-symlink JSON theme file within the byte cap."""
+    import json
+    import stat as _stat
+    from pathlib import Path
+    target = Path(path)
+    st = os.lstat(target)
+    if _stat.S_ISLNK(st.st_mode) or not _stat.S_ISREG(st.st_mode):
+        raise ValueError("Theme is not a regular file or is a symbolic link")
+    if st.st_size > _MAX_THEME_BYTES:
+        raise ValueError("Theme exceeds the size limit")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(str(target), flags)
+    try:
+        fst = os.fstat(fd)
+        if not _stat.S_ISREG(fst.st_mode) or fst.st_size > _MAX_THEME_BYTES:
+            raise ValueError("Theme is too large or is not a regular file")
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            raw = handle.read(_MAX_THEME_BYTES + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(raw) > _MAX_THEME_BYTES:
+        raise ValueError("Theme exceeds the size limit")
+    return json.loads(raw.decode("utf-8"))
+
+
+def _sanitize_theme_id(stem: str) -> str:
+    """Turn a source filename stem into a safe, persistent, non-colliding user theme id."""
+    import re
+    cleaned = re.sub(r"[^A-Za-z0-9_-]+", "-", str(stem or "")).strip("_-")
+    if cleaned.lower().startswith("bs-"):
+        cleaned = cleaned[3:].lstrip("_-")
+    cleaned = cleaned.lstrip("_")[:64].strip("_-")
+    if not cleaned:
+        cleaned = "custom"
+    if cleaned in BUILTIN_THEMES or cleaned in COLOR_PALETTE_IDS:
+        cleaned = f"{cleaned[:57]}-custom"
+    return cleaned
+
+
+def import_theme_file(path, config) -> tuple[str, dict]:
+    """Validate, atomically persist, and register a user theme JSON file.
+
+    Returns ``(tid, normalized_theme)``. Raises ``ValueError`` on invalid theme data or unsafe
+    input files, and ``OSError`` if persisting to the user's themes directory fails.
+    """
+    import json
+    import tempfile
+    from pathlib import Path
+    src = Path(path)
+    raw = _read_regular_theme_json(src)
+    tid = _sanitize_theme_id(src.stem)
+    normalized = validate_theme(raw)
+    label = str(raw.get("name") or tid).strip() or tid
+    export: dict = {"name": label, "dark": bool(normalized.get("dark", True)),
+                    "on_text": normalized["on_text"]}
+    for k in _THEME_RGB_KEYS:
+        export[k] = list(normalized[k])
+    if normalized.get("wallpaper"):
+        export["wallpaper"] = normalized["wallpaper"]
+    folder = user_theme_dir(config)
+    dest = folder / f"{tid}.json"
+    if dest.is_symlink():
+        raise OSError("Refusing to overwrite a symlinked theme")
+    payload = json.dumps(export, indent=2).encode("utf-8")
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{tid}.", suffix=".tmp", dir=str(folder))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            fd = -1
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, dest)
+    except BaseException:
+        if fd >= 0:
+            os.close(fd)
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    register_theme(tid, raw)
+    return tid, THEMES[tid]
+
+
 def load_user_themes(config) -> list[tuple[str, str]]:
     """Register every themes/*.json (skips _-prefixed templates). Returns [(file, error)]; a bad
     theme file is skipped, never crashes startup (the airlock principle, applied to themes)."""
-    import json
     errors: list[tuple[str, str]] = []
     folder = user_theme_dir(config)
     _ensure_theme_template(folder)
@@ -292,12 +393,23 @@ def load_user_themes(config) -> list[tuple[str, str]]:
         if path.name.startswith("_"):
             continue
         try:
-            if path.is_symlink() or path.stat().st_size > 65536:
-                raise ValueError("Theme is too large or is a symbolic link")
-            register_theme(path.stem, json.loads(path.read_text(encoding="utf-8")))
+            register_theme(path.stem, _read_regular_theme_json(path))
         except Exception as e:  # noqa: BLE001
             errors.append((path.name, f"{type(e).__name__}: {e}"))
     return errors
+
+
+def _nomatch_colors(p: dict) -> tuple[str, str]:
+    """Legible (border_css, text_css) for findPill[nomatch='true'] against panel2."""
+    ground = p["panel2"]
+    fg_candidates = ((255, 138, 138), (232, 128, 128), (185, 28, 28), (140, 18, 18))
+    best_fg = max(fg_candidates, key=lambda c: ratio(c, ground))
+    if ratio(best_fg, ground) < 4.5:
+        best_fg = p["text"]
+        if ratio(best_fg, ground) < 4.5:
+            best_fg = (0, 0, 0) if ratio((0, 0, 0), ground) >= ratio((255, 255, 255), ground) else (255, 255, 255)
+    best_border = max(((235, 95, 95), (185, 40, 40), (255, 210, 210)), key=lambda c: ratio(c, ground))
+    return _rgb(best_border), _rgb(best_fg)
 
 
 def stylesheet(mode: str = "dark", translucent: bool = False,
@@ -327,17 +439,18 @@ def stylesheet(mode: str = "dark", translucent: bool = False,
     dis = _rgb(disabled_text(mode))
     panel_opaque = _rgb(p["panel"])
     scroll, scroll_hi = _rgb(p["scroll"]), _rgb(p["scroll_hi"])
+    nomatch_border, nomatch_fg = _nomatch_colors(p)
     return f"""
     QMainWindow, QDialog {{ background: {bg}; }}
     QWidget {{ color: {text}; {_fam}font-size: {font_px}px; }}
     QMenuBar {{ background: {panel2}; color: {text}; }}
-    QMenu {{ background: {panel}; color: {text}; border: 1px solid rgb(120,120,120); padding: 4px; }}
+    QMenu {{ background: {panel_opaque}; color: {text}; border: 1px solid rgb(120,120,120); padding: 4px; }}
     QMenu::item {{ padding: 5px 26px 5px 14px; border-radius: 4px; }}
     QMenuBar::item:selected, QMenu::item:selected {{ background: {on}; color: {on_text}; }}
     QMenu::separator {{ height: 1px; background: {panel2}; margin: 5px 8px; }}
     QMenu::item:disabled {{ color: {dis}; }}
     QMenu::indicator {{ width: 14px; height: 14px; margin-left: 6px; }}
-    QComboBox QAbstractItemView {{ border: 1px solid rgb(120,120,120); background: {panel}; }}
+    QComboBox QAbstractItemView {{ border: 1px solid rgb(120,120,120); background: {panel_opaque}; }}
     QStatusBar {{ background: {panel}; color: {text}; }}
     QLabel#paneHeader {{ background: {panel2}; color: {text}; padding: 5px 8px; font-weight: bold; }}
     QLabel#paneHeader[focused="true"] {{ border-bottom: 2px solid {green}; padding-bottom: 3px; }}
@@ -387,7 +500,7 @@ def stylesheet(mode: str = "dark", translucent: bool = False,
     QAbstractScrollArea::corner {{ background: {bg}; border: none; }}
     QLabel#findPill {{ background: {panel2}; color: {text}; border: 1px solid {on}; border-radius: 12px;
         padding: 5px 14px; font-weight: 600; }}
-    QLabel#findPill[nomatch="true"] {{ border-color: rgb(205,95,95); color: rgb(232,128,128); }}
+    QLabel#findPill[nomatch="true"] {{ border-color: {nomatch_border}; color: {nomatch_fg}; }}
     QCheckBox {{ spacing: 8px; }}
     QTabBar::tab {{ background: {panel}; padding: 7px 14px; }}
     QTabBar::tab:selected {{ background: {on}; color: {on_text}; }}
@@ -426,6 +539,7 @@ def palette(mode: str = "dark"):
     return pal
 
 
+@functools.lru_cache(maxsize=32)
 def status_icon(status: Status, size: int = 14) -> QIcon:
     """A filled circle in the health-status color (the sidebar/Options dot)."""
     rgb = DOT_COLOR.get(status, GREY)
@@ -440,6 +554,11 @@ def status_icon(status: Status, size: int = 14) -> QIcon:
     return QIcon(pm)
 
 
+def clear_caches() -> None:
+    """Release cached theme QIcons before QApplication teardown."""
+    status_icon.cache_clear()
+
+
 def channel_icon(favicon_path, size: int = 18, emoji: str = "") -> QIcon:
     """The service's favicon — or an emoji / faint neutral disc when there's no logo.
     No health dot: the sidebar stays clean; per-plugin health lives in Options → Plugins."""
@@ -449,10 +568,11 @@ def channel_icon(favicon_path, size: int = 18, emoji: str = "") -> QIcon:
     p.setRenderHint(QPainter.Antialiasing)
     fav = QPixmap(favicon_path) if (favicon_path and os.path.exists(favicon_path)) else None
     if fav is not None and not fav.isNull():
-        p.drawPixmap(0, 0, fav.scaled(size, size, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        scaled = fav.scaled(size, size, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        p.drawPixmap((size - scaled.width()) // 2, (size - scaled.height()) // 2, scaled)
     elif emoji:
         f = p.font()
-        f.setPointSizeF(size * 0.72)
+        f.setPixelSize(max(1, round(size * 0.72)))
         p.setFont(f)
         p.drawText(QRect(0, 0, size, size), Qt.AlignCenter, emoji)
     else:                                       # no favicon yet & no emoji: faint neutral disc
