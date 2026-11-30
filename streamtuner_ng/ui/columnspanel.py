@@ -7,13 +7,17 @@ switch to, and changes the table (and what is remembered for that feed) live.
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
+import math
+
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
     QAbstractItemView, QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QPushButton,
     QVBoxLayout, QWidget,
 )
 
 from .fieldfilter import clean_spec, field_kind, parse_number, value_counts
+
+FILTER_DEBOUNCE_MS = 160
 
 
 class ColumnsPanel(QWidget):
@@ -25,6 +29,11 @@ class ColumnsPanel(QWidget):
         self.setMinimumSize(280, 420)
         self.resize(330, 680)
         self._filter_busy = False
+        self._pending_edit: tuple | None = None
+        self._filter_timer = QTimer(self)
+        self._filter_timer.setSingleShot(True)
+        self._filter_timer.setInterval(FILTER_DEBOUNCE_MS)
+        self._filter_timer.timeout.connect(self.flush_filter)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(10, 10, 10, 10)
@@ -77,11 +86,11 @@ class ColumnsPanel(QWidget):
         self._contains = QLineEdit()
         self._contains.setPlaceholderText("Contains…")
         self._contains.setClearButtonEnabled(True)
-        self._contains.textChanged.connect(self._filter_edited)
+        self._contains.textChanged.connect(self._schedule_filter_edit)
         v.addWidget(self._contains)
         self._picks = QListWidget()
         self._picks.setSelectionMode(QAbstractItemView.NoSelection)
-        self._picks.itemChanged.connect(self._filter_edited)
+        self._picks.itemChanged.connect(self._picks_edited)
         v.addWidget(self._picks, 1)
         self._range = QWidget()
         r = QHBoxLayout(self._range)
@@ -91,13 +100,13 @@ class ColumnsPanel(QWidget):
         self._max.setPlaceholderText("To")
         for edit in (self._min, self._max):
             edit.setClearButtonEnabled(True)
-            edit.textChanged.connect(self._filter_edited)
+            edit.textChanged.connect(self._schedule_filter_edit)
             r.addWidget(edit)
         v.addWidget(self._range)
         self._since = QLineEdit()
         self._since.setPlaceholderText("Since (YYYY-MM-DD)")
         self._since.setClearButtonEnabled(True)
-        self._since.textChanged.connect(self._filter_edited)
+        self._since.textChanged.connect(self._schedule_filter_edit)
         v.addWidget(self._since)
         self._filter_note = QLabel()
         self._filter_note.setEnabled(False)
@@ -119,7 +128,84 @@ class ColumnsPanel(QWidget):
         item = self.list.currentItem()
         return item.data(Qt.UserRole) if item is not None else None
 
+    def _read_spec(self, field: str) -> tuple[str, dict]:
+        owner = self._owner
+        kind = field_kind(owner.model, field)
+        if kind == "text":
+            spec = {
+                "contains": self._contains.text(),
+                "values": [
+                    self._picks.item(i).data(Qt.UserRole)
+                    for i in range(self._picks.count())
+                    if self._picks.item(i).checkState() == Qt.Checked
+                ],
+            }
+        elif kind == "number":
+            spec = {}
+            for key, edit in (("min", self._min), ("max", self._max)):
+                val = parse_number(edit.text())
+                if val is not None:
+                    spec[key] = val
+        else:
+            spec = {"since": self._since.text()}
+        return kind, spec
+
+    def _commit_filter(self, cid: str, field: str, kind: str, spec: dict) -> None:
+        owner = self._owner
+        cleaned = clean_spec(kind, spec)
+        current_cid = getattr(owner, "current_channel", "")
+        if cid == current_cid:
+            owner._set_field_filter(field, cleaned)
+            self._mark_filtered()
+            cur_field = self._field()
+            self._clear_one.setEnabled(cur_field is not None and owner._field_filter(cur_field) is not None)
+            self._clear_every.setEnabled(owner._any_field_filter())
+        elif cid and hasattr(owner, "_field_filters"):
+            filters = owner._field_filters.setdefault(cid, {})
+            if cleaned:
+                filters[field] = cleaned
+            else:
+                filters.pop(field, None)
+            if not filters:
+                owner._field_filters.pop(cid, None)
+            if hasattr(owner, "_apply_field_filters"):
+                owner._apply_field_filters()
+
+    def _schedule_filter_edit(self, *_args) -> None:
+        if self._filter_busy:
+            return
+        field = self._field()
+        if field is None:
+            return
+        cid = getattr(self._owner, "current_channel", "")
+        kind, spec = self._read_spec(field)
+        self._pending_edit = (cid, field, kind, spec)
+        self._filter_timer.start()
+
+    def _picks_edited(self, *_args) -> None:
+        if self._filter_busy:
+            return
+        field = self._field()
+        if field is None:
+            return
+        self._filter_timer.stop()
+        self._pending_edit = None
+        cid = getattr(self._owner, "current_channel", "")
+        kind, spec = self._read_spec(field)
+        self._commit_filter(cid, field, kind, spec)
+
+    def flush_filter(self) -> None:
+        """Apply any pending debounced text/number/date filter edit synchronously."""
+        self._filter_timer.stop()
+        pending = self._pending_edit
+        self._pending_edit = None
+        if pending is None:
+            return
+        cid, field, kind, spec = pending
+        self._commit_filter(cid, field, kind, spec)
+
     def _show_filter(self) -> None:
+        self.flush_filter()
         field = self._field()
         owner = self._owner
         self._filter_busy = True
@@ -137,14 +223,34 @@ class ColumnsPanel(QWidget):
             self._filter_title.setText(f"Filter — {label}")
             if kind == "text":
                 self._contains.setText(spec.get("contains", ""))
-                self._picks.clear()
-                chosen = {v.casefold() for v in spec.get("values", ())}
-                for value, count in value_counts(owner.model, field):
-                    item = QListWidgetItem(f"{value}   ({count:,})")
-                    item.setData(Qt.UserRole, value)
-                    item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsUserCheckable)
-                    item.setCheckState(Qt.Checked if value.casefold() in chosen else Qt.Unchecked)
-                    self._picks.addItem(item)
+                chosen = {s.casefold() for v in spec.get("values", ()) if (s := str(v).strip())}
+                seen_cf: set[str] = set()
+                prev_blocked = self._picks.blockSignals(True)
+                self._picks.setUpdatesEnabled(False)
+                try:
+                    self._picks.clear()
+                    for value, count in value_counts(owner.model, field):
+                        cf = value.casefold()
+                        seen_cf.add(cf)
+                        item = QListWidgetItem(f"{value}   ({count:,})")
+                        item.setData(Qt.UserRole, value)
+                        item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsUserCheckable)
+                        item.setCheckState(Qt.Checked if cf in chosen else Qt.Unchecked)
+                        self._picks.addItem(item)
+                    for raw_val in spec.get("values", ()):
+                        value = str(raw_val).strip()
+                        cf = value.casefold()
+                        if value and cf not in seen_cf:
+                            seen_cf.add(cf)
+                            item = QListWidgetItem(f"{value}   (0)")
+                            item.setData(Qt.UserRole, value)
+                            item.setData(Qt.UserRole + 1, True)
+                            item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsUserCheckable)
+                            item.setCheckState(Qt.Checked)
+                            self._picks.addItem(item)
+                finally:
+                    self._picks.setUpdatesEnabled(True)
+                    self._picks.blockSignals(prev_blocked)
                 self._contains.show()
                 self._picks.show()
                 self._filter_note.setText("" if self._picks.count() else "No values loaded yet for this field.")
@@ -168,52 +274,83 @@ class ColumnsPanel(QWidget):
         field = self._field()
         if field is None:
             return
-        owner = self._owner
-        kind = field_kind(owner.model, field)
-        spec: dict = {}
-        if kind == "text":
-            spec = {"contains": self._contains.text(),
-                    "values": [self._picks.item(i).data(Qt.UserRole) for i in range(self._picks.count())
-                               if self._picks.item(i).checkState() == Qt.Checked]}
-        elif kind == "number":
-            spec = {k: parse_number(e.text()) for k, e in (("min", self._min), ("max", self._max))
-                    if parse_number(e.text()) is not None}
-        else:
-            spec = {"since": self._since.text()}
-        owner._set_field_filter(field, clean_spec(kind, spec))
-        self._busy = True
+        self._filter_timer.stop()
+        self._pending_edit = None
+        cid = getattr(self._owner, "current_channel", "")
+        kind, spec = self._read_spec(field)
+        self._commit_filter(cid, field, kind, spec)
+
+    def _clear_filter_inputs(self) -> None:
+        self._filter_busy = True
+        prev_blocked = self._picks.blockSignals(True)
+        self._picks.setUpdatesEnabled(False)
         try:
-            self._mark_filtered()
+            self._contains.clear()
+            self._min.clear()
+            self._max.clear()
+            self._since.clear()
+            for i in range(self._picks.count() - 1, -1, -1):
+                item = self._picks.item(i)
+                if item.data(Qt.UserRole + 1):
+                    self._picks.takeItem(i)
+                elif item.checkState() != Qt.Unchecked:
+                    item.setCheckState(Qt.Unchecked)
+            field = self._field()
+            self._clear_one.setEnabled(field is not None and bool(self._owner._field_filter(field)))
+            self._clear_every.setEnabled(self._owner._any_field_filter())
         finally:
-            self._busy = False
-        self._clear_one.setEnabled(owner._field_filter(field) is not None)
-        self._clear_every.setEnabled(owner._any_field_filter())
+            self._picks.setUpdatesEnabled(True)
+            self._picks.blockSignals(prev_blocked)
+            self._filter_busy = False
 
     def _clear_this(self) -> None:
         field = self._field()
-        if field is not None:
-            self._owner._set_field_filter(field, None)
-            self._mark_filtered()
-            self._show_filter()
+        if field is None:
+            return
+        cid = getattr(self._owner, "current_channel", "")
+        if self._pending_edit is not None and self._pending_edit[:2] == (cid, field):
+            self._filter_timer.stop()
+            self._pending_edit = None
+        else:
+            self.flush_filter()
+        self._owner._set_field_filter(field, None)
+        self._mark_filtered()
+        self._clear_filter_inputs()
 
     def _clear_all(self) -> None:
+        cid = getattr(self._owner, "current_channel", "")
+        if self._pending_edit is not None and self._pending_edit[0] == cid:
+            self._filter_timer.stop()
+            self._pending_edit = None
+        else:
+            self.flush_filter()
         self._owner._clear_field_filters()
         self._mark_filtered()
-        self._show_filter()
+        self._clear_filter_inputs()
 
     def _mark_filtered(self) -> None:
         """'· filtered' beside each field that has a filter on."""
-        for i in range(self.list.count()):
-            item = self.list.item(i)
-            field = item.data(Qt.UserRole)
-            base = item.data(Qt.UserRole + 1) or item.text()
-            item.setData(Qt.UserRole + 1, base)
-            item.setText(f"{base}   · filtered" if self._owner._field_filter(field) else base)
+        prev_busy = self._busy
+        prev_blocked = self.list.blockSignals(True)
+        self._busy = True
+        try:
+            for i in range(self.list.count()):
+                item = self.list.item(i)
+                field = item.data(Qt.UserRole)
+                base = item.data(Qt.UserRole + 1) or item.text()
+                item.setData(Qt.UserRole + 1, base)
+                wanted = f"{base}   · filtered" if self._owner._field_filter(field) else base
+                if item.text() != wanted:
+                    item.setText(wanted)
+        finally:
+            self.list.blockSignals(prev_blocked)
+            self._busy = prev_busy
 
     def refresh(self) -> None:
         """Rebuild the list from the feed being viewed (called whenever something relevant changes)."""
         if self._busy:
             return
+        self.flush_filter()
         self._busy = True
         try:
             self._heading.setText(f"Fields — {self._owner._feed_title()}")
@@ -235,13 +372,21 @@ class ColumnsPanel(QWidget):
                 self.list.addItem(item)
             self._mark_filtered()
             self.list.verticalScrollBar().setValue(scroll)
-            self.list.blockSignals(False)
             row = next((i for i in range(self.list.count()) if self.list.item(i).data(Qt.UserRole) == keep), -1)
-            self.list.setCurrentRow(row)                  # the field being filtered stays selected
+            self.list.setCurrentRow(row)                  # set before unblocking so _show_filter runs once
+            self.list.blockSignals(False)
             self._show_filter()
         finally:
             self.list.blockSignals(False)
             self._busy = False
+
+    def hideEvent(self, event) -> None:
+        self.flush_filter()
+        super().hideEvent(event)
+
+    def closeEvent(self, event) -> None:
+        self.flush_filter()
+        super().closeEvent(event)
 
     def _ticked(self, item) -> None:
         if self._busy:
@@ -264,6 +409,12 @@ class ColumnsPanel(QWidget):
 
 
 def _fmt(value) -> str:
-    if value is None:
+    if value is None or isinstance(value, bool):
         return ""
-    return str(int(value)) if float(value).is_integer() else f"{value:g}"
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return ""
+    if not math.isfinite(f):
+        return ""
+    return str(int(f)) if abs(f) < 1e15 and f.is_integer() else f"{f:g}"
