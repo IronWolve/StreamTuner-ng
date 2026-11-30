@@ -31,7 +31,18 @@ from .stationtable import StationTable
 from .spectrogram import Spectrogram
 from .vumeter import VuMeter
 from .worker import run_async, run_io, run_cache, run_playback, run_credentials
-from .cache import CatalogCache
+from .cache import CatalogCache, catalog_bytes
+
+
+class _BgRefreshPayload:
+    __slots__ = ("rows", "cost", "unchanged", "categories", "categories_fresh")
+
+    def __init__(self, rows, cost, unchanged, categories, categories_fresh):
+        self.rows = rows
+        self.cost = cost
+        self.unchanged = unchanged
+        self.categories = categories
+        self.categories_fresh = categories_fresh
 
 
 class StickyMenu(QMenu):
@@ -58,6 +69,8 @@ class MainWindow(QMainWindow):
     _CACHE_STALE_S = 6 * 3600           # disk cache older than this -> freshen in the background
     _REFRESH_EVERY_MS = 20 * 60 * 1000  # periodic background refresh of the current category
     _STREAM_RETRY_DELAYS_MS = (2000, 4000, 8000, 15000, 30000)   # tries after a stream drops, about a minute in all
+    _ICON_RETRY_BACKOFF_S = (2, 10, 60)  # capped backoff for transient icon fetch exceptions only
+    _MAX_PAGES = 2048                    # hard cap against providers that ignore pagination offsets
 
     def __init__(self, config, host, player):
         super().__init__()
@@ -74,8 +87,10 @@ class MainWindow(QMainWindow):
         self._retrying = False
         self._np_full = ""
         self._np_meta = ""            # bitrate/codec suffix shown right after the title
+        self._np_state = ""           # last rendered now-playing state (gates 1 Hz re-elision)
         self._play_gen = 0
         self._play_started_at = 0.0
+        self._play_steady_at = 0.0
         self._closing = False
         self._close_waiting = False
         self._close_timer = QTimer(self)
@@ -88,6 +103,10 @@ class MainWindow(QMainWindow):
         self._cat_cancel = threading.Event()       # stops the category fetch of a service the view has left
         self._view_search = False
         self._search_query = None
+        self._search_pending = set()
+        self._search_acc = {}
+        self._search_pages: dict[str, int] = {}
+        self._search_capped = False
         self._cache_epoch: dict[str, int] = {}
         self._loading_key = None
         self._page_retries = set()
@@ -95,16 +114,29 @@ class MainWindow(QMainWindow):
         self._load_cancel = threading.Event()
         self._play_cancel = threading.Event()
         self._icon_cancel = threading.Event()
+        self._wallpaper_gen = 0
+        self._wallpaper_cancel = threading.Event()
+        self._fav_star_mode: str | None = None
+        self._active_options = None
         self._local_add_pending = False
         self._local_add_state = None
         self._cache_events = {}
         self._cache_generation = 0
         self._icon_epoch = 0
         self._icon_retry_at = OrderedDict()
+        self._icon_retry_counts: dict[tuple[str, str], int] = {}
+        self._icon_retry_timer = QTimer(self)
+        self._icon_retry_timer.setSingleShot(True)
+        self._icon_retry_timer.timeout.connect(self._retry_visible_icons)
+        self._favicon_retry_cids: set[str] = set()
+        self._favicon_retry_timer = QTimer(self)
+        self._favicon_retry_timer.setSingleShot(True)
+        self._favicon_retry_timer.timeout.connect(self._retry_failed_favicons)
         self._cat_ages = {}
         self._load_complete = True
         self._load_errors = []
         self._load_notes = []
+        self._load_pages = 0
         self._load_started = False
         self._retain_during_load = False
         self._fresh_rows = []
@@ -123,8 +155,12 @@ class MainWindow(QMainWindow):
         self._station_icons = OrderedDict()        # station favicon URL -> QIcon (None = in-flight)
         self._derived_icons = OrderedDict()        # station URL -> QIcon for favicon-less rows (SHOUTcast/TuneIn); None=in-flight, "miss"=none
         self._station_favicons = self.config.icon_mode() != "off"   # off -> service logo for all (full/small differ only on disk)
+        self._icon_settings_state = self._icon_settings_key()
         self._pending_play = False
+        self._pending_play_title = ""
+        self._playing_retriable = False
         self._playing_row: dict | None = None     # the row currently streaming (for the album-art box)
+        self._art_source_pm = None
         self._show_art = bool(self.config.get("show_album_art", True))
         self._viz = self.config.get("visualization", "")
         if self._viz not in ("off", "vu", "spectrogram"):   # migrate the old show_vu bool
@@ -134,8 +170,9 @@ class MainWindow(QMainWindow):
         self._muted = False                       # mute is never remembered: the app always starts with sound
         self._normalize = bool(self.config.get("normalize", False))   # loudness normalization (dynaudnorm)
         self._discord = None                  # Discord Rich Presence (created lazily when enabled)
+        self._discord_was_enabled = self._discord_enabled()
         self._discord_pending = None          # throttle: latest queued presence (tuple, or "CLEAR")
-        self._discord_last = 0.0              # monotonic time the last presence was actually sent
+        self._discord_last = float("-inf")    # monotonic time the last presence was actually sent
         self._song_history = SongHistory(self.config)   # every song heard, saved with its time (View → Song history)
         self._song_window = None
         self._playing_row_url = ""            # url of the row currently streaming
@@ -147,6 +184,10 @@ class MainWindow(QMainWindow):
         self._icon_refresh = QTimer(self)     # coalesce lazy station-favicon repaints into one
         self._icon_refresh.setSingleShot(True)
         self._icon_refresh.timeout.connect(self._flush_icon_refresh)
+        self._panel_refresh_pending = False
+        self._pass_channel_columns = None
+        self._tray_state = None
+        self._stream_label_text = ""
         self.setWindowTitle(f"{APP_NAME} {__version__}")
         self.resize(1060, 660)
 
@@ -170,10 +211,12 @@ class MainWindow(QMainWindow):
         self._vu_timer.timeout.connect(self._tick_viz)
         # Visual polling starts only for visible, active playback.
         self._song_ask_gen = 0                   # F5 in Favorites: a newer ask replaces an older one
+        self._song_ask_cancel = threading.Event()
+        self._want_song_hunt = False
         self._field_filters: dict[str, dict[str, dict]] = {}   # feed id -> {field: filter spec}, for this session
         self._reload_all_job = None              # View -> Reload all, created on first use
-        self._bg_done: dict = {}                 # (cid, cat) -> callback(ok) for Reload all
-        self._bg_inflight: set = set()           # (cid, cat) currently being background-refreshed
+        self._bg_job_seq = 0
+        self._bg_inflight: dict = {}             # (cid, cat) -> (job_id, done) currently being background-refreshed
         self._refresh_timer = QTimer(self)       # periodic freshening of the viewed category
         self._refresh_timer.timeout.connect(self._periodic_refresh)
         self._refresh_timer.start(self._REFRESH_EVERY_MS)
@@ -457,6 +500,8 @@ class MainWindow(QMainWindow):
             if not items:
                 self._nav.forget(key)
                 self.statusBar().showMessage(f"{cat} is no longer in this service", 2500)
+            elif items[0] is self.categories.currentItem():
+                self._on_category(items[0], None)
             else:
                 self.categories.setCurrentItem(items[0])
         else:
@@ -465,9 +510,31 @@ class MainWindow(QMainWindow):
             self.channels.setCurrentItem(item)
         self._nav_update()
 
+    def _fit_art_pixmap(self, pm):
+        floor, cap = 56, 140                           # tiny favicons get a visible floor; big art caps
+        pane_w = self._services_pane.width() if hasattr(self, "_services_pane") else 0
+        max_w = min(cap, max(floor, pane_w - 12)) if pane_w > 0 else cap
+        w, h = pm.width(), pm.height()
+        if w > max_w or h > cap:
+            return pm.scaled(max_w, cap, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        if 0 < w < floor and 0 < h < cap:
+            pm = pm.scaled(floor, cap, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            if pm.width() > max_w or pm.height() > cap:
+                pm = pm.scaled(max_w, cap, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        return pm
+
     def _position_art(self) -> None:
+        if self.art.isHidden():
+            return
+        src = getattr(self, "_art_source_pm", None)
+        if src is not None and not src.isNull():
+            fitted = self._fit_art_pixmap(src)
+            cur = self.art.pixmap()
+            if cur.isNull() or cur.size() != fitted.size():
+                self.art.setPixmap(fitted)
+                self.art.resize(fitted.size())
         pm = self.art.pixmap()
-        if self.art.isHidden() or pm.isNull():
+        if pm.isNull():
             return
         m = 6
         y = self._services_pane.height() - pm.height() - m
@@ -481,6 +548,7 @@ class MainWindow(QMainWindow):
         so a Shoutcast station shows its own site's favicon, not the generic Shoutcast logo.
         v2 will prefer the song's real cover art (Radio Paradise / Local mp3)."""
         if not self._show_art or self._playing_row is None:
+            self._art_source_pm = None
             self.art.hide()
             return
         row = self._playing_row
@@ -490,10 +558,12 @@ class MainWindow(QMainWindow):
         if pm is not None and not pm.isNull():
             self._show_art_pixmap(pm)
         else:
+            self._art_source_pm = None
             self.art.hide()                            # nothing local yet — wait for the fetch
         from ..favicons import best_station_icon          # cached-derived > directory favicon > derive
         run_io(lambda r=dict(row): best_station_icon(self.config, r),
-               lambda path, t=token: self._apply_art(t, path))
+               lambda path, t=token: self._apply_art(t, path),
+               cancelled=self._icon_cancel)
 
     def _apply_art(self, token, path) -> None:
         if self._closing:
@@ -503,21 +573,18 @@ class MainWindow(QMainWindow):
         if token != getattr(self, "_art_token", ""):
             return                                     # a different stream started — stale result
         from PySide6.QtGui import QPixmap
-        pm = QPixmap(path) if path else QPixmap()
+        pm = QPixmap(path) if isinstance(path, str) and path else QPixmap()
         if not pm.isNull():
             self._show_art_pixmap(pm)
         elif self.art.pixmap().isNull():
+            self._art_source_pm = None
             self.art.hide()
 
     def _show_art_pixmap(self, pm) -> None:
-        floor, cap = 56, 140                           # tiny favicons get a visible floor; big art caps
-        w = pm.width()
-        if w > cap:
-            pm = pm.scaledToWidth(cap, Qt.SmoothTransformation)
-        elif 0 < w < floor:
-            pm = pm.scaledToWidth(floor, Qt.SmoothTransformation)
-        self.art.setPixmap(pm)
-        self.art.resize(pm.size())
+        self._art_source_pm = pm
+        fitted = self._fit_art_pixmap(pm)
+        self.art.setPixmap(fitted)
+        self.art.resize(fitted.size())
         self.art.show()
         self._position_art()                           # geometry + raise above the list, after show()
 
@@ -567,7 +634,7 @@ class MainWindow(QMainWindow):
         self.np_label.setMinimumWidth(200)
         self.np_label.setContextMenuPolicy(Qt.CustomContextMenu)        # right-click the track for options
         self.np_label.customContextMenuRequested.connect(self._nowplaying_menu)
-        self.np_label.setToolTip("Right-click for track options (copy, info, website)")
+        self.np_label.setToolTip("")                                    # only shown while playing
         self.player.set_volume(self.config.get("volume", self.player.volume))   # restore saved volume
         self.vol = QSlider(Qt.Horizontal)
         self.vol.setFixedWidth(120)
@@ -737,6 +804,7 @@ class MainWindow(QMainWindow):
             self._on_channel(self.channels.currentItem(), None)
         if self._field_filters:
             self._apply_field_filters()               # a rebuilt list keeps its "filtered" marks
+        self._icon_settings_state = self._icon_settings_key()
 
     def _add_channel_separator(self) -> None:
         """A thin divider line in the Services list (separates Favorites/Local from the services)."""
@@ -764,7 +832,7 @@ class MainWindow(QMainWindow):
                           key=lambda c: c.title.lower())                       # then services A–Z
 
         def add(ch, locked: bool) -> None:
-            a = QAction(ch.title, self, checkable=True)
+            a = QAction(ch.title, self.m_channels, checkable=True)
             if locked:                                   # internal feature: always on, can't toggle
                 a.setChecked(True)
                 a.setEnabled(False)
@@ -785,7 +853,7 @@ class MainWindow(QMainWindow):
         for ch in services:
             add(ch, False)
         self.m_channels.addSeparator()
-        self.m_channels.addAction(QAction("Manage Plugins…", self, triggered=self._open_options))
+        self.m_channels.addAction(QAction("Manage Plugins…", self.m_channels, triggered=self._open_options))
 
     def _set_visible(self, cid: str, on: bool) -> None:
         self.host.set_visible(cid, on)
@@ -806,14 +874,20 @@ class MainWindow(QMainWindow):
                 it.setIcon(self._channel_icon(cid))
                 break
 
-    def _on_favicon(self, cid: str, path) -> None:
+    def _on_favicon(self, cid: str, path, *, retried: bool = False) -> None:
         if self._closing:
             return
         if isinstance(path, str) and path:
+            self._favicon_retry_cids.discard(cid)
             self._favicons[cid] = path
             self._svc_icons.pop(cid, None)    # rebuild the generic fallback now that the logo is in
             self._set_channel_icon(cid)
-            self.model.refresh_icons()        # paint generic icons for any icon-less rows on screen
+            if cid == self.current_channel or self.current_channel in self.INTERNAL_CHANNELS or self._view_search:
+                self.model.refresh_icons(roles=self.model.ICON_ONLY_ROLES)
+        elif not retried and not isinstance(path, CancelledError):
+            self._favicon_retry_cids.add(cid)
+            if not self._favicon_retry_timer.isActive():
+                self._favicon_retry_timer.start(60_000)
 
     def _load_channel_favicons(self) -> None:
         from ..favicons import ensure_favicon
@@ -822,7 +896,22 @@ class MainWindow(QMainWindow):
                 continue
             cid = ch.id
             run_io(lambda c=ch: ensure_favicon(self.config, c),
-                   lambda path, cid=cid: self._on_favicon(cid, path))
+                   lambda path, cid=cid: self._on_favicon(cid, path, retried=False),
+                   cancelled=self._icon_cancel)
+
+    def _retry_failed_favicons(self) -> None:
+        if self._closing or self._icons_clearing or not self._favicon_retry_cids:
+            return
+        cids, self._favicon_retry_cids = set(self._favicon_retry_cids), set()
+        from ..favicons import ensure_favicon
+        for cid in cids:
+            ch = self.host.channels.get(cid)
+            if (ch is None or ch.test_only or not self.host.is_enabled(cid)
+                    or not getattr(ch, "homepage", "") or cid in self._favicons):
+                continue
+            run_io(lambda c=ch: ensure_favicon(self.config, c),
+                   lambda path, cid=cid: self._on_favicon(cid, path, retried=True),
+                   cancelled=self._icon_cancel)
 
     def _channel_menu(self, pos) -> None:
         item = self.channels.itemAt(pos)
@@ -903,7 +992,7 @@ class MainWindow(QMainWindow):
                 return
             text, ok = QInputDialog.getText(self, label, f"{label}:", QLineEdit.Password,
                                             current or "")
-            if not ok:
+            if not ok or self._closing:
                 self._secret_edit_pending.discard(key)
                 return
             completed = threading.Event()
@@ -951,15 +1040,9 @@ class MainWindow(QMainWindow):
         if not path.lower().endswith(".csv"):
             path += ".csv"
         destination = Path(path)
-        cols = [("title", "Title"), ("url", "URL"), ("genre", "Genre"), ("country", "Country"),
-                ("bitrate", "Bitrate"), ("format", "Format"), ("homepage", "Homepage")]
+        base_cols = [("title", "Title"), ("url", "URL"), ("genre", "Genre"), ("country", "Country"),
+                     ("bitrate", "Bitrate"), ("format", "Format"), ("homepage", "Homepage")]
         labels = {field[2:]: label for label, field in self.model.columns() if field.startswith("x:")}
-        extra_keys = []
-        for item in snapshot:
-            for key in (item.get("extra") or {}):
-                if key not in extra_keys and len(extra_keys) < 12:
-                    extra_keys.append(key)
-        cols += [("x:" + key, labels.get(key, key.replace("_", " ").title())) for key in extra_keys]
         # Favorites/Local replace rows on mutation; they do not edit them in place.
         # Capturing the tuple keeps the exact list version selected by the user.
         secret_snapshot = tuple(self.config.secrets._cache.copy().values())
@@ -972,6 +1055,14 @@ class MainWindow(QMainWindow):
         def write_csv():
             fd = temporary = None
             try:
+                extra_keys = []
+                for item in snapshot:
+                    if cancel.is_set():
+                        raise CancelledError("CSV export cancelled")
+                    for key in (item.get("extra") or {}):
+                        if key not in extra_keys and len(extra_keys) < 12:
+                            extra_keys.append(key)
+                cols = base_cols + [("x:" + key, labels.get(key, key.replace("_", " ").title())) for key in extra_keys]
                 fd, temporary = tempfile.mkstemp(prefix=destination.name + ".", suffix=".tmp",
                                                  dir=str(destination.parent))
                 with os.fdopen(fd, "w", newline="", encoding="utf-8") as stream:
@@ -1042,7 +1133,7 @@ class MainWindow(QMainWindow):
                         bad += 1
                         continue
                     bitrate = row.get("bitrate", "")
-                    parsed.append(make_row(title=row.get("title") or row["url"], url=row["url"],
+                    parsed.append(make_row(title=row.get("title") or redact_url(row["url"]), url=row["url"],
                                            genre=row.get("genre", ""), country=row.get("country", ""),
                                            homepage=row.get("homepage", ""),
                                            bitrate=int(bitrate) if bitrate.isdigit() else 0,
@@ -1090,7 +1181,8 @@ class MainWindow(QMainWindow):
         ch = self.host.channels.get(cid)
         from ..favicons import ensure_favicon
         run_io(lambda: ensure_favicon(self.config, ch),
-               lambda path: self._on_favicon(cid, path))
+               lambda path: self._on_favicon(cid, path, retried=True),
+               cancelled=self._icon_cancel)
 
     # ---- station favicons (artwork in the list; small lists only) ----
     def _station_icon(self, row):
@@ -1104,7 +1196,8 @@ class MainWindow(QMainWindow):
                 if isinstance(ic, QIcon):
                     self._station_icons.move_to_end(fav)
                     return ic
-                if time.monotonic() >= self._icon_retry_at.get(("station", fav), float("inf")):
+                if ic == "retry" and time.monotonic() >= self._icon_retry_at.get(("station", fav), float("inf")):
+                    self._icon_retry_at.pop(("station", fav), None)
                     self._station_icons.pop(fav, None)
                     self._request_station_icon(fav)
             else:
@@ -1117,7 +1210,8 @@ class MainWindow(QMainWindow):
                     if isinstance(ic, QIcon):
                         self._derived_icons.move_to_end(url)
                         return ic
-                    if time.monotonic() >= self._icon_retry_at.get(("derived", url), float("inf")):
+                    if ic == "retry" and time.monotonic() >= self._icon_retry_at.get(("derived", url), float("inf")):
+                        self._icon_retry_at.pop(("derived", url), None)
                         self._derived_icons.pop(url, None)
                         self._request_derived_icon(row)
                 else:
@@ -1171,13 +1265,18 @@ class MainWindow(QMainWindow):
                 self._station_icons[url] = ic
                 self._trim_icons(self._station_icons)
                 self._icon_retry_at.pop(("station", url), None)
+                self._icon_retry_counts.pop(("station", url), None)
                 self._icon_dirty.add(url)
                 self._icon_refresh.start(150)        # debounce: one repaint per burst of loads
-
                 return
-        self._station_icons.pop(url, None)
-        self._station_icons[url] = "retry"
-        self._icon_failed("station", url, path)
+        if isinstance(path, BaseException):
+            self._station_icons[url] = "retry"
+            self._icon_failed("station", url, path)
+        else:
+            self._station_icons[url] = "miss"
+            self._icon_retry_at.pop(("station", url), None)
+            self._icon_retry_counts.pop(("station", url), None)
+            self._trim_icons(self._station_icons)
 
     def _request_derived_icon(self, row) -> None:
         """For a station with no directory favicon (SHOUTcast/TuneIn), derive its broadcaster logo
@@ -1201,21 +1300,29 @@ class MainWindow(QMainWindow):
                 self._derived_icons[url] = ic
                 self._trim_icons(self._derived_icons)
                 self._icon_retry_at.pop(("derived", url), None)
+                self._icon_retry_counts.pop(("derived", url), None)
                 self._icon_dirty.add(url)
                 self._icon_refresh.start(150)        # debounce: one repaint per burst
                 return
-        self._derived_icons[url] = "miss"
-        self._icon_failed("derived", url, path)
+        if isinstance(path, BaseException):
+            self._derived_icons[url] = "retry"
+            self._icon_failed("derived", url, path)
+        else:
+            self._derived_icons[url] = "miss"
+            self._icon_retry_at.pop(("derived", url), None)
+            self._icon_retry_counts.pop(("derived", url), None)
+            self._trim_icons(self._derived_icons)
 
     def _flush_icon_refresh(self) -> None:
         keys, self._icon_dirty = self._icon_dirty, set()
-        self.model.refresh_icons(keys)            # only the rows whose icon arrived
+        self.model.refresh_icons(keys, roles=self.model.ICON_ONLY_ROLES)   # only DecorationRole on arrived rows
 
     # ---- loading flow (all async through the airlock) ----
     def _on_channel(self, cur, _prev) -> None:
         if not cur or not cur.data(Qt.UserRole):
             return
         self._reset_load()
+        self._cancel_song_hunt()
         self._cancel_pending_icons()
         self._next_channel_gen()
         self._load_gen += 1
@@ -1238,19 +1345,22 @@ class MainWindow(QMainWindow):
         cached = self._cat_cache.get(cid)
         if cached:
             self._fill_categories(cid, cached)
-            if time.monotonic() - self._cat_ages.get(cid, 0) > self._CACHE_STALE_S:
+            if time.monotonic() - self._cat_ages.get(cid, float("-inf")) > self._CACHE_STALE_S:
                 self._fetch_categories(cid, generation, self.current_category)
         elif cid in self.INTERNAL_CHANNELS:
             self._fetch_categories(cid, generation)
         else:
             self.categories.addItem("Loading…")
             run_cache(lambda: self.config.cache_load(cid, "__categories__"),
-                      lambda result: self._on_cached_categories(cid, generation, result))
+                      lambda result: self._on_cached_categories(cid, generation, result),
+                      cancelled=self._cat_cancel)
 
     def _on_cached_categories(self, cid, generation, cached, view_generation=None) -> None:
         if self._closing or cid != self.current_channel or generation != self._channel_gen:
             return
         if view_generation is not None and view_generation != self._load_gen:
+            return
+        if isinstance(cached, CancelledError):
             return
         if isinstance(cached, tuple) and cached[0]:
             self._cat_cache[cid] = cached[0]
@@ -1289,14 +1399,19 @@ class MainWindow(QMainWindow):
                           key=(cid, "__categories__"), cancelled=cancel)
             if not unchanged or fresh:
                 derived = self.current_category == getattr(self.host.channels.get(cid), "listeners_category", None)
-                preserve_view = (not fresh and bool(self.current_category)
-                                 and (self.current_category in cats or derived)
-                                 and self.categories.count() > 0)
+                preserve_view = (self._view_search
+                                 or (not fresh and bool(self.current_category)
+                                     and (self.current_category in cats or derived)
+                                     and self.categories.count() > 0))
                 self._fill_categories(cid, cats,
-                                      preferred=self.current_category if preserve_view else preferred,
+                                      preferred=self.current_category if (preserve_view and self.current_category) else preferred,
                                       fresh=fresh, preserve_view=preserve_view)
         else:
             self._refreshing = False
+            self._load_complete = False
+            self._want_song_hunt = False
+            if isinstance(result, CancelledError) or getattr(result, "status", None) == Status.CANCELLED:
+                return
             msg = result.message if isinstance(result, Result) else str(result)
             self._list_message(f"Showing saved stations — {cid}: {msg or 'No categories returned'}"
                                if self.model.rowCount() else f"Unable to load {cid}: {msg or 'No categories returned'}")
@@ -1324,13 +1439,38 @@ class MainWindow(QMainWindow):
             self.categories.setCurrentRow(cats.index(preferred) if preferred in cats else 0)
         finally:
             self.categories.blockSignals(False)
+        preserve_view = preserve_view or self._view_search
         if not preserve_view:
             self._on_category(self.categories.currentItem(), None, fresh=fresh)
+        elif self.categories.currentItem() is not None:
+            if not self.current_category or (self._view_search and self.current_category not in cats):
+                self.current_category = self.categories.currentItem().text()
+
+    def _is_local_files(self, cid: str) -> bool:
+        return bool(getattr(self.host.channels.get(cid), "local_files", False))
+
+    def _disk_cache_load(self, cid: str, cat: str):
+        if self._is_local_files(cid):
+            return self.config.cache_load(cid, cat, local=True)
+        return self.config.cache_load(cid, cat)
+
+    def _load_disk_catalog(self, cid: str, cat: str):
+        disk = self._disk_cache_load(cid, cat)
+        if isinstance(disk, tuple) and len(disk) >= 2:
+            rows, age = disk[0], disk[1]
+            return rows, age, catalog_bytes(rows)
+        return disk
 
     def _on_category(self, cur, _prev, fresh=False) -> None:
         if self._closing or not cur or cur.text() == "Loading…":
             return
         self._reset_load()
+        if fresh:
+            self._song_ask_gen += 1
+            self._song_ask_cancel.set()
+            self._song_ask_cancel = threading.Event()
+        else:
+            self._cancel_song_hunt()
         self._cancel_pending_icons()              # icons asked for the list just left are no use now
         self._view_search = False
         self._back_button.hide()
@@ -1347,7 +1487,7 @@ class MainWindow(QMainWindow):
         gen = self._load_gen
         self._loading_key = None
         if cat == getattr(self.host.channels.get(cid), "listeners_category", ""):
-            self._show_listeners(cid, gen)
+            self._show_listeners(cid, gen, fresh=fresh)
             return
         cached = None if fresh or cid in self.INTERNAL_CHANNELS else self._cache.get((cid, cat))
         if cached is not None:
@@ -1360,7 +1500,7 @@ class MainWindow(QMainWindow):
         else:
             self.model.set_rows([])
             self.statusBar().showMessage(f"Loading {cat}…")
-            run_cache(lambda: self.config.cache_load(cid, cat),
+            run_cache(lambda: self._load_disk_catalog(cid, cat),
                       lambda disk: self._on_cached_rows(cid, cat, gen, disk),
                       cancelled=self._load_cancel)      # a list passed over while arrowing down is never parsed
 
@@ -1370,8 +1510,9 @@ class MainWindow(QMainWindow):
         if isinstance(disk, CancelledError):
             return                                # the view moved on before this list was read
         if isinstance(disk, tuple):
-            cached, age = disk
-            admitted = self._cache.put((cid, cat), cached, age=age)
+            cached, age = disk[0], disk[1]
+            cost = disk[2] if len(disk) >= 3 else None
+            admitted = self._cache.put((cid, cat), cached, age=age, cost=cost)
             self._update_cache_label()
             self._show_cached_rows(cid, cat, cached, merge_all=admitted)
             if age > self._CACHE_STALE_S:
@@ -1386,11 +1527,17 @@ class MainWindow(QMainWindow):
         self._load_station_favicons()
         self._list_message(f"Loaded {len(rows):,} saved stations")
 
+    def _page_limit(self, ch, offset: int) -> int:
+        if offset == 0:
+            return getattr(ch, "page_size", None) or self.ALL_LIMIT
+        return getattr(ch, "page_batch_size", None) or getattr(ch, "page_size", None) or self.ALL_LIMIT
+
     def _begin_load(self, cid, cat, gen) -> None:
         self._load_started = False
         self._load_complete = True
         self._load_errors = []
         self._load_notes = []
+        self._load_pages = 0
         self._fresh_rows = []
         self._fresh_seen = set()
         self._pending_restore = None
@@ -1398,7 +1545,7 @@ class MainWindow(QMainWindow):
             self.model.set_rows([])
         self._list_message(f"Refreshing {cat} — showing saved stations" if self._retain_during_load
                            else f"Loading {cat}…")
-        first = getattr(self.host.channels.get(cid), "page_size", None) or self.ALL_LIMIT
+        first = self._page_limit(self.host.channels.get(cid), 0)
         self._load_page(cid, cat, 0, first, gen)
 
 
@@ -1418,18 +1565,44 @@ class MainWindow(QMainWindow):
         self.proxy.sort(-1)          # no per-channel default → natural (source/insertion) order
         self.table.horizontalHeader().setSortIndicator(-1, Qt.AscendingOrder)
 
-    def _show_listeners(self, cid: str, gen: int) -> None:
+    def _show_listeners(self, cid: str, gen: int, *, fresh: bool = False) -> None:
         """The '★ With Listeners' view = the channel's All pool filtered to stations with a live
-        listener count (>0). Reuses the loaded All data (instant); loads All first if needed."""
+        listener count (>0). Reuses memory/disk All data; loads All from network only on miss."""
         ch = self.host.channels.get(cid)
         all_cat = getattr(ch, "all_category", "")
-        if self._cache.get((cid, all_cat)) is not None:    # All already loaded -> filter now
+        if not fresh and self._cache.get((cid, all_cat)) is not None:    # All already loaded -> filter now
             self._render_listeners(cid)
-        else:                                              # need the full list first
+            if self._cache.age((cid, all_cat)) > self._CACHE_STALE_S:
+                self._bg_refresh(cid, all_cat)
+            return
+        if not fresh and all_cat and cid not in self.INTERNAL_CHANNELS:
             self.model.set_rows([])
-            self.statusBar().showMessage("Loading the full list to find stations with listeners…")
-            first = getattr(ch, "page_size", None) or self.ALL_LIMIT
-            self._load_page(cid, all_cat, 0, first, gen)   # _finish_load filters when it completes
+            self.statusBar().showMessage("Loading saved stations with listeners…")
+            run_cache(lambda: self._load_disk_catalog(cid, all_cat),
+                      lambda disk: self._on_cached_listeners(cid, all_cat, gen, disk),
+                      cancelled=self._load_cancel)
+            return
+        self._begin_load_listeners(cid, all_cat, gen)
+
+    def _on_cached_listeners(self, cid: str, all_cat: str, gen: int, disk) -> None:
+        if self._closing or gen != self._load_gen or cid != self.current_channel:
+            return
+        if isinstance(disk, CancelledError):
+            return
+        if isinstance(disk, tuple):
+            cached, age = disk[0], disk[1]
+            cost = disk[2] if len(disk) >= 3 else None
+            admitted = self._cache.put((cid, all_cat), cached, age=age, cost=cost)
+            self._update_cache_label()
+            self._render_listeners(cid, rows=None if admitted else cached)
+            if age > self._CACHE_STALE_S:
+                self._bg_refresh(cid, all_cat)
+        else:
+            self._begin_load_listeners(cid, all_cat, gen)
+
+    def _begin_load_listeners(self, cid: str, all_cat: str, gen: int) -> None:
+        self._begin_load(cid, all_cat, gen)
+        self.statusBar().showMessage("Loading the full list to find stations with listeners…")
 
     def _render_listeners(self, cid: str, rows=None) -> None:
         rows = [r for r in (self._union(cid) if rows is None else rows)
@@ -1464,9 +1637,7 @@ class MainWindow(QMainWindow):
                 self._busy_retries[retry] = self._busy_retries.get(retry, 0) + 1
                 def ask_again():
                     if not self._closing and gen == self._load_gen and not self._load_cancel.is_set():
-                        self._load_page(cid, cat, offset,
-                                        (getattr(ch, "page_size", None) if offset == 0 else getattr(ch, "page_batch_size", None))
-                                        or self.ALL_LIMIT, gen)
+                        self._load_page(cid, cat, offset, self._page_limit(ch, offset), gen)
                 QTimer.singleShot(500, ask_again)
                 return
             if offset and retry not in self._page_retries and self.host.is_enabled(cid):
@@ -1474,18 +1645,26 @@ class MainWindow(QMainWindow):
                 self._list_message(f"Loaded {self.model.rowCount():,} stations; retrying next batch…")
                 def again():
                     if not self._closing and gen == self._load_gen and not self._load_cancel.is_set():
-                        self._load_page(cid, cat, offset,
-                                        getattr(ch, "page_batch_size", None) or self.ALL_LIMIT, gen)
+                        self._load_page(cid, cat, offset, self._page_limit(ch, offset), gen)
                 QTimer.singleShot(1000, again)
                 return
+            was_retained = self._retain_during_load
             self._loading_key = None
             self._cancel_button.hide()
             self._refreshing = False
             self._load_complete = False
+            self._want_song_hunt = False
+            self._retain_during_load = False
+            self._fresh_rows = []
+            self._fresh_seen = set()
+            self._pending_restore = None
             message = getattr(result, "message", str(result)) or "Request failed"
             self._list_message(f"Refresh failed; saved stations retained. {self.config.redact(message)}"
-                               if self._retain_during_load else f"Incomplete list: {self.config.redact(message)}")
+                               if was_retained else f"Incomplete list: {self.config.redact(message)}")
             self._retry_button.show()
+            if self._panel_refresh_pending:
+                self._panel_refresh_pending = False
+                self._refresh_columns_panel()
             return
         rows = result.data or []
         self._load_complete &= bool(getattr(result, "complete", True))
@@ -1513,15 +1692,19 @@ class MainWindow(QMainWindow):
                 self._load_started = True
             self._apply_column_visibility()
         more, next_offset = self._page_continuation(ch, cat, offset, result)
+        self._load_pages += 1
         loaded_count = len(self._fresh_rows) if self._retain_during_load else self.model.rowCount()
         if more and offset and rows and loaded_count == known_before and loaded_count < self.ALL_LIMIT:
             more = False                                  # a page of rows that were all listed already: the service ignores the
             self._load_notes.append("Paging stopped: a page repeated stations already listed")  # offset, so end here
+        if more and self._load_pages >= self._MAX_PAGES:
+            more = False
+            self._load_complete = False
+            self._load_errors.append("Paging limit reached")
         if more and loaded_count < self.ALL_LIMIT:
             self._list_message(f"Refreshing: {loaded_count:,} stations received; showing saved stations"
                                if self._retain_during_load else f"Loaded {loaded_count:,} stations… loading more")
-            self._load_page(cid, cat, next_offset,
-                            getattr(ch, "page_batch_size", None) or getattr(ch, "page_size", None) or self.ALL_LIMIT, gen)
+            self._load_page(cid, cat, next_offset, self._page_limit(ch, next_offset), gen)
         else:
             if more:
                 self._load_complete = False
@@ -1550,7 +1733,9 @@ class MainWindow(QMainWindow):
                                 else self._empty_message(cid, cat)) + notes)
         else:
             detail = self.config.redact("; ".join(self._load_errors[:3]))
-            self._list_message(f"Partial list: {len(rows):,} stations. Saved complete list retained. {detail}")
+            retained = " Saved complete list retained." if self._retain_during_load else ""
+            suffix = f" {detail}" if detail else ""
+            self._list_message(f"Partial list: {len(rows):,} stations.{retained}{suffix}")
         self._retry_button.setVisible(not complete)
         self._retain_during_load = False
         self._fresh_rows = []
@@ -1558,8 +1743,15 @@ class MainWindow(QMainWindow):
         self._pending_restore = None
         self._update_cache_label()
         self._load_station_favicons()
+        if self._panel_refresh_pending:
+            self._panel_refresh_pending = False
+            self._refresh_columns_panel()
         if cat == getattr(ch, "all_category", "") and self.current_category == getattr(ch, "listeners_category", ""):
-            self._render_listeners(cid, rows=rows if complete else None)
+            self._render_listeners(cid, rows=rows)
+        want_hunt = self._want_song_hunt
+        self._want_song_hunt = False
+        if want_hunt and cid == "bookmarks" and not self._view_search and complete:
+            self._ask_favorite_songs()
 
 
     def _is_all(self, cid: str, cat: str) -> bool:
@@ -1572,8 +1764,8 @@ class MainWindow(QMainWindow):
         channel = self.host.channels.get(cid)
         all_key = (cid, getattr(channel, "all_category", None))
         cutoff = self._cache.timestamp(all_key)
-        snapshots = [(self._cache.timestamp(key), values) for key, values in self._cache.items()
-                     if key[0] == cid and self._cache.timestamp(key) >= cutoff]
+        snapshots = [(stamp, values) for _key, values, stamp in self._cache.iter_source(cid)
+                     if stamp >= cutoff]
         seen = {}
         for _stamp, values in sorted(snapshots, key=lambda item: item[0]):
             for row in values:
@@ -1596,6 +1788,9 @@ class MainWindow(QMainWindow):
     def _channel_columns(self, cid: str) -> list:
         """Extra columns for the viewed channel. Favorites and Local hold stations from many services,
         so they offer the extras (of every enabled service) that their saved stations carry."""
+        cached = getattr(self, "_pass_channel_columns", None)
+        if cached is not None and cached[0] == cid:
+            return cached[1]
         if cid in ("bookmarks", "local"):
             used = self._saved_extra_keys(cid)
             seen, out = set(), []
@@ -1704,7 +1899,11 @@ class MainWindow(QMainWindow):
         menu.addAction(QAction("Fields window…   drag to reorder", menu, triggered=self._open_columns_panel))
         menu.addAction(QAction("Fit columns to contents", menu, triggered=self._fit_columns))
         menu.addAction(QAction(f"Reset {feed} to defaults", menu, triggered=self._reset_columns))
-        self._refresh_columns_panel()
+        if self._loading_key is not None or getattr(self, "_search_pending", None):
+            self._panel_refresh_pending = True
+        else:
+            self._panel_refresh_pending = False
+            self._refresh_columns_panel()
 
     _ALWAYS_OFFERED = frozenset({"title", "url", "listformat", "source"})
 
@@ -1847,18 +2046,24 @@ class MainWindow(QMainWindow):
         return ch.title if ch else ""
 
     def _apply_column_visibility(self) -> None:
-        self._sync_extra_columns()
-        if not self.model.rowCount():
-            self._rebuild_columns_menu()          # the field list still follows the feed being viewed
-            return
-        self._layout_applying = True
+        cid = self.current_channel
+        prev_pass = getattr(self, "_pass_channel_columns", None)
+        self._pass_channel_columns = (cid, self._channel_columns(cid))
         try:
-            for col, (_label, field) in enumerate(self.model.columns()):
-                self.table.setColumnHidden(col, not (self.model.has_field(field) and self._column_wanted(field)))
-            self._apply_column_layout()
+            self._sync_extra_columns(cid)
+            if not self.model.rowCount():
+                self._rebuild_columns_menu()          # the field list still follows the feed being viewed
+                return
+            self._layout_applying = True
+            try:
+                for col, (_label, field) in enumerate(self.model.columns()):
+                    self.table.setColumnHidden(col, not (self.model.has_field(field) and self._column_wanted(field)))
+                self._apply_column_layout()
+            finally:
+                self._layout_applying = False
+            self._rebuild_columns_menu()
         finally:
-            self._layout_applying = False
-        self._rebuild_columns_menu()
+            self._pass_channel_columns = prev_pass
 
     # ---- remembered widths and order, by field name (so they survive switching services) ----
     def _stored_layout(self) -> dict:
@@ -1943,7 +2148,7 @@ class MainWindow(QMainWindow):
         fav = bool(bm and bm.is_favourite(row.get("url", "")))
         menu.addAction("Remove favorite" if fav else "★ Favorite",
                        lambda: self._toggle_favourite_row(row))
-        if self.current_channel == "local":
+        if self.current_channel == "local" and not self._view_search:
             menu.addAction("Remove from Local", lambda: self._remove_local_row(row))
         menu.addSeparator()
         menu.addAction("Copy URL", lambda: QApplication.clipboard().setText(copy_url(self._stream_address(row))))
@@ -1998,6 +2203,8 @@ class MainWindow(QMainWindow):
             menu.addAction("Remove favorite" if is_fav else "★ Favorite", lambda: self._toggle_favourite_row(fav_row))
             menu.addSeparator()
         track = clean_icy_title(self._np_full or "")
+        if track == row.get("title"):
+            track = ""
         if track:
             menu.addAction("Copy playing track", lambda: QApplication.clipboard().setText(track))
         menu.addAction("Copy URL", lambda: QApplication.clipboard().setText(copy_url(self._stream_address(row))))
@@ -2018,7 +2225,8 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"Re-caching icon for {title}…")
         from ..favicons import best_station_icon
         run_io(lambda r=dict(row): best_station_icon(self.config, r, refetch=True),
-               lambda path, r=dict(row): self._after_recache(r, path))
+               lambda path, r=dict(row): self._after_recache(r, path),
+               cancelled=self._icon_cancel)
 
     def _after_recache(self, row: dict, path) -> None:
         if self._closing:
@@ -2028,11 +2236,23 @@ class MainWindow(QMainWindow):
         if isinstance(path, str) and path:
             pm = QPixmap(path)
             sz = f"{pm.width()}×{pm.height()}" if not pm.isNull() else "?"
-            fav = row.get("favicon", "")
-            if fav and not pm.isNull():                       # refresh the list row's icon too
-                self._station_icons[fav] = QIcon(path)
-                self._icon_dirty.add(fav)
-                self._icon_refresh.start(50)
+            if not pm.isNull():
+                ic = QIcon(pm)
+                fav = row.get("favicon", "")
+                if fav:                                       # refresh the list row's icon too
+                    self._station_icons[fav] = ic
+                    self._icon_retry_at.pop(("station", fav), None)
+                    self._icon_retry_counts.pop(("station", fav), None)
+                    self._icon_dirty.add(fav)
+                    self._icon_refresh.start(50)
+                else:
+                    url = row.get("url", "")
+                    if url:
+                        self._derived_icons[url] = ic
+                        self._icon_retry_at.pop(("derived", url), None)
+                        self._icon_retry_counts.pop(("derived", url), None)
+                        self._icon_dirty.add(url)
+                        self._icon_refresh.start(50)
             if self._playing_row and self._playing_row.get("url") == row.get("url"):
                 self._art_token = self._playing_row.get("url", "")
                 self._apply_art(self._art_token, path)        # update the now-playing box live
@@ -2048,13 +2268,34 @@ class MainWindow(QMainWindow):
         self.btn_play.setChecked(bool(self.player.is_playing))      # nothing started: the button must not say it did
         self.statusBar().showMessage("Select a station to play", 4000)
 
+    def _play_last_or_selected(self, *_a) -> None:
+        """Tray 'Play last station': resume `_last_row` when stopped, else stop active/pending playback."""
+        if self._playing_row or self._pending_play or self.btn_play.isChecked():
+            self._stop()
+            return
+        if self._last_row:
+            self._play_row(self._last_row)
+            return
+        self._play_selected()
+
+    def _sync_np_tooltip(self) -> None:
+        tip = "Right-click for track options (copy, info, website)" if self._playing_row else ""
+        if self.np_label.toolTip() != tip:
+            self.np_label.setToolTip(tip)
+
     def _play_refused(self, message: str) -> None:
         """A station that cannot be played: say so, and make the button, the label and the pending flag
         show that nothing is playing (they were set the moment Play was pressed)."""
         self._pending_play = False
+        self._pending_play_title = ""
         self._status_error(message)
         self.btn_play.setChecked(bool(self.player.is_playing))
-        self.np_label.setText(self._np_full if self.player.is_playing else "Can't play this station")
+        if self.player.is_playing and self._playing_row:
+            self._elide_np()
+        else:
+            self._np_state = ""
+            self.np_label.setText("Can't play this station")
+        self._refresh_tray_menu()
 
     def _space_pressed(self) -> None:
         """Space: play or pause as before, except that with another station selected than the one playing,
@@ -2086,6 +2327,7 @@ class MainWindow(QMainWindow):
         cancel = self._play_cancel
         self._play_gen += 1
         self._pending_play = True
+        self._pending_play_title = row["title"]
         self.btn_play.setChecked(True)
         self.act_stop.setEnabled(True)
         generation = self._play_gen
@@ -2093,7 +2335,9 @@ class MainWindow(QMainWindow):
         row.setdefault("_source", src)
         ch = self.host.channels.get(src)
         if ch is not None and getattr(ch, "needs_resolve", False):
+            self._np_state = ""
             self.np_label.setText(f"Resolving {row['title']}…")
+            self._refresh_tray_menu()
             run_playback(lambda: self.host.call(src, "resolve_url", row, cancel_event=cancel, playback=True),
                          lambda res: self._start_playback(row, res, generation), cancelled=cancel)
         else:
@@ -2116,16 +2360,19 @@ class MainWindow(QMainWindow):
         if row.get("url", "").startswith("audioaddict://"):
             return "audioaddict"
         src = row.get("_source")
-        if src and src in self.host.channels:
+        if src and src != "bookmarks" and src in self.host.channels:
             return src
         if "opml.radiotime.com" in row.get("url", "") and "tunein" in self.host.channels:
             return "tunein"
+        if src and src in self.host.channels:
+            return src
         return self.current_channel
 
     def _start_playback(self, row: dict, resolved, generation=None) -> None:
         if self._closing or (generation is not None and generation != self._play_gen):
             return
         self._pending_play = False
+        self._pending_play_title = ""
         origin = self.host.channels.get(self._resolve_source(row))
         local = bool(getattr(origin, "local_files", False))   # plugin opted in to file:// stations
         row = station_row(row, local=local)
@@ -2136,7 +2383,12 @@ class MainWindow(QMainWindow):
             if not isinstance(resolved, Result) or not resolved.ok or not isinstance(resolved.data, dict):
                 self._status_error(self.config.redact(getattr(resolved, "message", "Unable to resolve station")))
                 self.btn_play.setChecked(bool(self.player.is_playing))
-                self.np_label.setText(self._np_full if self.player.is_playing else "Connection failed")
+                if self.player.is_playing and self._playing_row:
+                    self._elide_np()
+                else:
+                    self._np_state = ""
+                    self.np_label.setText("Connection failed")
+                self._refresh_tray_menu()
                 return
             url = resolved.data.get("url")
         else:
@@ -2150,16 +2402,26 @@ class MainWindow(QMainWindow):
         if not (self.player.play(url, local=True) if local else self.player.play(url)):
             self._status_error(self.config.redact(self.player.error or "Audio playback is unavailable"))
             self.btn_play.setChecked(bool(self.player.is_playing))
+            if self.player.is_playing and self._playing_row:
+                self._elide_np()
+            else:
+                self._np_state = ""
+                self.np_label.setText("Playback failed")
+            self._refresh_tray_menu()
             return
         self._play_started_at = time.monotonic()
+        self._play_steady_at = 0.0
+        self._playing_retriable = str(url).startswith(("http://", "https://", "icy://", "mmsh://"))
         self._playing_bitrate = row.get("bitrate", 0)
         self._playing_row_url = row["url"]
         self._np_full = row["title"]
         self._np_meta = ""
-        self._elide_np()
+        self._np_state = ("connecting", row["title"], "")
         self._playing_row = row
         self._last_row = row
+        self._sync_np_tooltip()
         self._update_art()
+        self._update_tray_np(row["title"])
         self.btn_play.setChecked(True)
         self.act_play.setEnabled(True)
         bm = self.host.channels.get("bookmarks")
@@ -2171,7 +2433,7 @@ class MainWindow(QMainWindow):
             except (ValueError, OSError) as exc:
                 self._status_error(self.config.redact(exc))
             self._cache.pop(("bookmarks", "History"), None)
-            if self.current_channel == "bookmarks" and self.current_category == "History":
+            if self.current_channel == "bookmarks" and self.current_category == "History" and not self._view_search:
                 self._replace_rows(bm.update_streams("History"))
         self.act_fav.setChecked(bool(bm and bm.is_favourite(row["url"])))
         self.np_label.setText(f"Connecting — {row['title']}")
@@ -2211,8 +2473,7 @@ class MainWindow(QMainWindow):
         is not worth trying (a local file that ended, or the tries are used up)."""
         if self._retry_pending:
             return True
-        url = str((self._playing_row or {}).get("url", ""))
-        if not url.startswith(("http://", "https://", "icy://", "mmsh://")):
+        if not self._playing_retriable or self._playing_row is None:
             return False
         if self._stream_retries >= len(self._STREAM_RETRY_DELAYS_MS):
             self._stream_retries = 0
@@ -2224,6 +2485,7 @@ class MainWindow(QMainWindow):
         token, row = self._retry_token, self._playing_row
         self.statusBar().showMessage(
             f"Stream interrupted — trying again ({self._stream_retries} of {len(self._STREAM_RETRY_DELAYS_MS)})…", 6000)
+        self._np_state = ""
         self.np_label.setText(f"Reconnecting — {self._np_full}")
         QTimer.singleShot(delay, lambda: self._retry_play(row, token))
         return True
@@ -2242,18 +2504,24 @@ class MainWindow(QMainWindow):
         self._retry_token += 1                               # a try that is waiting must not start the sound later
         self._retry_pending = False
         self._stream_retries = 0
+        self._play_steady_at = 0.0
+        self._playing_retriable = False
         self._play_gen += 1
         self._play_cancel.set()
         self._pending_play = False
+        self._pending_play_title = ""
         self.player.stop()
         self._playing_row_url = ""
         self.btn_play.setChecked(False)
-        self.np_label.setText("Stopped")
-        self._update_tray_np("")
+        self._np_full = ""
         self._np_meta = ""
+        self._np_state = ""
+        self.np_label.setText("Stopped")
+        self._playing_row = None
+        self._sync_np_tooltip()
+        self._update_tray_np("")
         self._last_notified_title = ""
         self._discord_clear()
-        self._playing_row = None
         self._update_art()
         self.statusBar().showMessage("Stopped")
         self._sync_visualizer()
@@ -2273,18 +2541,24 @@ class MainWindow(QMainWindow):
         url = (row or {}).get("url", "")
         if local is None or not url:
             return
+        had_rows = hasattr(local, "_rows")
+        before = len(local._rows) if had_rows else None
         try:
-            local.remove(url)
+            removed = local.remove(url)
         except (OSError, ValueError) as exc:
             self._status_error(self.config.redact(exc))
             return
+        if removed is False or (had_rows and len(local._rows) == before):
+            return
         self._cache.pop(("local", self.current_category), None)
-        if self.current_channel == "local":
+        if self.current_channel == "local" and not self._view_search:
             self._drop_row_from_view(url)
         self.statusBar().showMessage("Removed from Local: " + str(row.get("title", url)))
 
     def _delete_selected(self) -> bool:
         """Delete in the station list: removes the selected station from Local, or from Favorites."""
+        if self._view_search:
+            return False
         row = self._selected_row()
         if not row:
             return False
@@ -2304,7 +2578,7 @@ class MainWindow(QMainWindow):
         if not row or not bm:
             return
         row = dict(row)
-        row.setdefault("_source", self.current_channel)   # remember origin (for resolving on play)
+        row.setdefault("_source", self._resolve_source(row))   # remember origin (for resolving on play)
         try:
             now = bm.toggle(row)
         except (OSError, ValueError) as exc:
@@ -2312,25 +2586,31 @@ class MainWindow(QMainWindow):
             return
         self._sync_selection_actions()
         self._cache.pop(("bookmarks", "Favorites"), None)   # the favourites list changed -> stale cache
-        if self.current_channel == "bookmarks" and self.current_category == "Favorites" and not now:
+        if self.current_channel == "bookmarks" and self.current_category == "Favorites" and not self._view_search and not now:
             url = row.get("url", "")                          # viewing the list we just edited ->
             self._drop_row_from_view(url)                     # drop the row now, keep the place in the list
             self.statusBar().showMessage("Removed from Favorites: " + row["title"])
         else:
-            self.model.refresh_icons({row.get("url", "")})   # elsewhere: just flip the ★ marker of that row in place
+            self.model.refresh_favourite(row.get("url", ""))  # elsewhere: just flip the ★ marker of that row in place
             self.statusBar().showMessage(("Favorited " if now else "Unfavorited ") + row["title"])
+        if self._playing_row and self._playing_row.get("url") == row.get("url"):
+            self._refresh_tray_menu()
         if now and not row.get("favicon"):   # icon-less station -> derive its real favicon (background)
             from ..favicons import derive_station_favicon_url
             url = row.get("url", "")
             run_io(lambda: derive_station_favicon_url(row),
-                   lambda favurl, u=url: self._on_derived_favicon(u, favurl), priority=1, newest_first=True)
+                   lambda favurl, u=url: self._on_derived_favicon(u, favurl),
+                   priority=1, newest_first=True, cancelled=self._icon_cancel)
 
     def _on_derived_favicon(self, station_url: str, favurl) -> None:
         if self._closing:
             return
         bm = self.host.channels.get("bookmarks")
-        if favurl and bm:
-            bm.set_favicon(station_url, favurl)   # stamp it on the saved favourite (shows next view)
+        if isinstance(favurl, str) and favurl and bm:
+            try:
+                bm.set_favicon(station_url, favurl)   # stamp it on the saved favourite (shows next view)
+            except (OSError, ValueError):
+                pass
 
     def _notify(self, title: str, message: str, row: dict | None) -> None:
         """Fire an OS desktop notification via the system tray. No-op when notifications are off
@@ -2367,6 +2647,7 @@ class MainWindow(QMainWindow):
         title = self.config.redact(title)
         if title:
             self._np_full = title
+            self._np_state = ("playing", self._np_full, self._np_meta)
             self._elide_np()
             self.model.set_playing(self._playing_row_url, title)   # keep the table cell in sync
             self._log_song(title)
@@ -2412,7 +2693,7 @@ class MainWindow(QMainWindow):
         super().resizeEvent(e)
         if getattr(self, "spectro", None) is not None:
             self.spectro.reset_width()    # window resized -> spectrogram back to its normal width
-        if self._np_full:
+        if self._np_full and self._playing_row:
             self._elide_np()
 
     # ---- misc actions ----
@@ -2429,7 +2710,7 @@ class MainWindow(QMainWindow):
             for index, name in enumerate(('bg', 'panel', 'fg')):
                 painter.fillRect(index * 20, 0, 20, 18, QColor(colors[name]))
             painter.end()
-            action = QAction(QIcon(swatch), colors['name'], self, checkable=True)
+            action = QAction(QIcon(swatch), colors['name'], menu, checkable=True)
             action.setChecked(self.config.get('theme', 'dark') == colors['id'])
             action.triggered.connect(lambda _checked=False, mode=colors['id']: self._set_theme(mode))
             action.hovered.connect(lambda palette=colors, item=action, parent=menu:
@@ -2457,9 +2738,9 @@ class MainWindow(QMainWindow):
         self._theme_actions = {}
         current = self.config.get("theme", "dark")
         for mode, label in theme.THEME_LABELS.items():
-            if mode.startswith('bs-'):
+            if mode in theme.COLOR_PALETTE_IDS:
                 continue  # the grouped Colors menu presents these palettes
-            a = QAction(label, self, checkable=True)
+            a = QAction(label, self._theme_menu, checkable=True)
             a.setChecked(current == mode)
             a.triggered.connect(lambda _=False, m=mode: self._set_theme(m))
             self._theme_menu.addAction(a)
@@ -2482,18 +2763,18 @@ class MainWindow(QMainWindow):
         cur = self.config.get("wallpaper_image", "") or ""
         known = {spec for spec, _ in BUILTIN_WALLPAPERS}
 
-        off = QAction("Off", self, checkable=True)
+        off = QAction("Off", self._wallpaper_menu, checkable=True)
         off.setChecked(not on)
         off.triggered.connect(lambda _=False: self._set_wallpaper_choice(None))
         self._wallpaper_menu.addAction(off)
         self._wallpaper_menu.addSeparator()
         for spec, label in BUILTIN_WALLPAPERS:
-            a = QAction(label, self, checkable=True)
+            a = QAction(label, self._wallpaper_menu, checkable=True)
             a.setChecked(on and cur == spec)
             a.triggered.connect(lambda _=False, s=spec: self._set_wallpaper_choice(s))
             self._wallpaper_menu.addAction(a)
         self._wallpaper_menu.addSeparator()
-        load = QAction("Load image…", self, checkable=True)
+        load = QAction("Load image…", self._wallpaper_menu, checkable=True)
         load.setChecked(on and cur != "" and cur not in known)   # an absolute custom path is active
         load.triggered.connect(lambda _=False: self._set_wallpaper_choice("__load__"))
         self._wallpaper_menu.addAction(load)
@@ -2538,6 +2819,9 @@ class MainWindow(QMainWindow):
     def _paint_favourite_star(self, mode: str) -> None:
         """The Favorite button's star: a plain outline when the station is not a favourite, a filled gold star
         when it is. Only the star lights up, never the whole button."""
+        if getattr(self, "_fav_star_mode", None) == mode and not self.act_fav.icon().isNull():
+            return
+        self._fav_star_mode = mode
         from PySide6.QtCore import QPointF
         from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPolygonF
         dark = theme.is_dark(mode)
@@ -2564,26 +2848,74 @@ class MainWindow(QMainWindow):
                 icon.addPixmap(pixmap, icon_mode, state)
         self.act_fav.setIcon(icon)
 
-    def _apply_appearance(self, mode: str) -> None:
-        """Apply theme + wallpaper + font together: palette, a translucency-aware stylesheet, the app
-        font, and the wallpaper pixmap. Used at startup and on every theme/wallpaper/font change."""
+    def _apply_theme_chrome(self, mode: str, shown: bool, fam: str, px: int) -> None:
         from PySide6.QtWidgets import QApplication
         app = QApplication.instance()
-        spec = self._active_wallpaper_spec(mode)
-        fam, px = theme.app_font(self.config)
-        f = app.font()
         if not hasattr(app, "_streamtuner_default_font_family"):
-            app._streamtuner_default_font_family = f.family()
-        f.setFamily(fam or app._streamtuner_default_font_family)
-        f.setPixelSize(px)
-        app.setFont(f)
-        app.setPalette(theme.palette(mode))                              # keep OS dark-mode from bleeding in
+            app._streamtuner_default_font_family = app.font().family()
+        key = (mode, bool(shown), fam, px)
+        if getattr(app, "_streamtuner_appearance_key", None) != key or not app.styleSheet():
+            f = app.font()
+            f.setFamily(fam or app._streamtuner_default_font_family)
+            f.setPixelSize(px)
+            app.setFont(f)
+            app.setPalette(theme.palette(mode))                              # keep OS dark-mode from bleeding in
+            app.setStyleSheet(theme.stylesheet(mode, translucent=bool(shown), font_family=fam, font_px=px))
+            app._streamtuner_appearance_key = key
         self._paint_favourite_star(mode)
-        shown = self._apply_wallpaper(spec)       # first: the panels are only see-through when an image sits behind them
-        app.setStyleSheet(theme.stylesheet(mode, translucent=shown, font_family=fam, font_px=px))
         tray = getattr(self, "_tray", None)
         if tray is not None and hasattr(tray.contextMenu(), "refresh"):
             tray.contextMenu().refresh()
+
+    def _apply_appearance(self, mode: str) -> None:
+        """Apply theme + wallpaper + font together: palette, a translucency-aware stylesheet, the app
+        font, and the wallpaper pixmap. Used at startup and on every theme/wallpaper/font change."""
+        spec = self._active_wallpaper_spec(mode)
+        fam, px = theme.app_font(self.config)
+        wd = getattr(self, "_wallpaper_widget", None)
+        dim = int(self.config.get("wallpaper_dim", 35))
+        self._wallpaper_gen += 1
+        gen = self._wallpaper_gen
+        self._wallpaper_cancel.set()
+        self._wallpaper_cancel = threading.Event()
+        if not spec:
+            if wd is not None:
+                wd.set_wallpaper(None, dim)
+            self._apply_theme_chrome(mode, False, fam, px)
+            return
+        if wd is None:
+            self._apply_theme_chrome(mode, True, fam, px)
+            return
+        from . import wallpaper as _wp
+        if spec in _wp._BUILTIN_CACHE:
+            pix = _wp._BUILTIN_CACHE[spec]
+            wd.set_wallpaper(pix, dim)
+            shown = pix is not None
+            self._apply_theme_chrome(mode, shown, fam, px)
+            if not shown:
+                self.statusBar().showMessage(f"Wallpaper image not found or unreadable: {spec[:120]}", 8000)
+            return
+        # Decode uncached/custom wallpaper off the UI thread; keep panels opaque until it lands.
+        wd.set_wallpaper(None, dim)
+        self._apply_theme_chrome(mode, False, fam, px)
+        base = theme.user_theme_dir(self.config) if (spec and spec != "synthwave") else None
+        cancel = self._wallpaper_cancel
+        run_io(lambda s=spec, b=base: _wp.load_wallpaper_image(s, base_dir=b),
+               lambda img, g=gen, m=mode, s=spec, b=base, ff=fam, fp=px: self._on_wallpaper_loaded(g, m, s, b, ff, fp, img),
+               cancelled=cancel)
+
+    def _on_wallpaper_loaded(self, gen: int, mode: str, spec: str, base, fam: str, px: int, image) -> None:
+        if self._closing or gen != self._wallpaper_gen:
+            return
+        if isinstance(image, BaseException):
+            image = None
+        from .wallpaper import wallpaper_from_image
+        wd = getattr(self, "_wallpaper_widget", None)
+        pix = wallpaper_from_image(spec, image, base_dir=base) if image is not None else None
+        shown = pix is not None
+        if wd is not None:
+            wd.set_wallpaper(pix, int(self.config.get("wallpaper_dim", 35)))
+        self._apply_theme_chrome(mode, shown, fam, px)
         if spec and not shown:
             self.statusBar().showMessage(f"Wallpaper image not found or unreadable: {spec[:120]}", 8000)
 
@@ -2612,12 +2944,13 @@ class MainWindow(QMainWindow):
         self._update_cache_label()
 
 
-    def _reload(self, *_a, preferred=None) -> None:
+    def _reload(self, *_a, preferred=None, ask_songs: bool = True) -> None:
         cid = self.current_channel
         if not cid:
             return
-        if cid == "bookmarks" and self.config.get("reload_favorites_song", True):
-            QTimer.singleShot(400, self._ask_favorite_songs)        # after the list has been rebuilt
+        self._cancel_song_hunt()
+        if cid == "bookmarks" and ask_songs and self.config.get("reload_favorites_song", True):
+            self._want_song_hunt = True                         # triggered in _finish_load once the list is rebuilt
         if self.host.health[cid].auto_disabled:
             self.host.set_enabled(cid, True)
         selected = preferred or self.current_category
@@ -2637,6 +2970,12 @@ class MainWindow(QMainWindow):
     SONG_ASK_LIMIT = 100
     SONG_ASK_PARALLEL = 3
 
+    def _cancel_song_hunt(self) -> None:
+        self._want_song_hunt = False
+        self._song_ask_gen += 1
+        self._song_ask_cancel.set()
+        self._song_ask_cancel = threading.Event()
+
     def _music_playing(self) -> bool:
         """Is a station playing right now? Background work then goes one step at a time."""
         try:
@@ -2647,6 +2986,7 @@ class MainWindow(QMainWindow):
     def _ask_favorite_songs(self) -> None:
         """F5 in Favorites/History: ask the first 100 listed stations' streams which song they announce now
         (each address once, three at a time — two while music plays — at low priority) and show the answers in the Playing column."""
+        import inspect
         from ..net.http import run_low
         from ..songnow import current_song
         if self._closing or self.current_channel != "bookmarks":
@@ -2659,28 +2999,51 @@ class MainWindow(QMainWindow):
                 urls.append(row["url"])
             if len(urls) >= self.SONG_ASK_LIMIT:
                 break
+        self._song_ask_cancel.set()
+        self._song_ask_cancel = threading.Event()
+        cancel = self._song_ask_cancel
         self._song_ask_gen += 1
         gen, pending, state = self._song_ask_gen, list(reversed(urls)), {"active": 0, "asked": 0, "answers": 0}
         total = len(urls)
         if not total:
             return
-        found = dict(self.model.live_songs)
+        try:
+            params = inspect.signature(current_song).parameters
+            accepts_cancel = "cancel_event" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        except (TypeError, ValueError):
+            accepts_cancel = False
+
+        def probe(u: str) -> str:
+            if accepts_cancel:
+                return run_low(current_song, u, cancel_event=cancel)
+            return run_low(current_song, u)
 
         def pump() -> None:
-            while pending and state["active"] < (2 if self._music_playing() else self.SONG_ASK_PARALLEL):
+            while (pending and not cancel.is_set() and not self._closing
+                   and gen == self._song_ask_gen
+                   and state["active"] < (2 if self._music_playing() else self.SONG_ASK_PARALLEL)):
                 url = pending.pop()
                 state["active"] += 1
-                run_async(lambda u=url: run_low(current_song, u), lambda song, u=url: landed(u, song), priority=20)
+                run_async(lambda u=url: probe(u), lambda song, u=url: landed(u, song),
+                          priority=20, cancelled=cancel)
 
         def landed(url, song) -> None:
             state["active"] -= 1
             state["asked"] += 1
-            if self._closing or gen != self._song_ask_gen:
+            if self._closing or gen != self._song_ask_gen or cancel.is_set():
                 return
-            if isinstance(song, str) and song:
-                state["answers"] += 1
-                found[url] = song
-                self.model.set_live_songs(found)
+            if isinstance(song, str):
+                clean = self.config.redact(song) if song else ""
+                if clean:
+                    state["answers"] += 1
+                    was_populated = self.model.has_field("playing")
+                    self.model.set_live_song(url, clean)
+                    if not was_populated:
+                        self._apply_column_visibility()
+                elif url in self.model.live_songs:
+                    self.model.set_live_song(url, "")
             if pending or state["active"]:
                 self.statusBar().showMessage(f"Playing songs: asked {state['asked']} of {total} stations…")
                 pump()
@@ -2696,7 +3059,7 @@ class MainWindow(QMainWindow):
         else:
             self._invalidate_source(cid)
             self._cache.mark_stale(cid)
-            self._cat_ages[cid] = 0
+            self._cat_ages[cid] = float("-inf")
 
 
     def _update_cache_label(self) -> None:
@@ -2704,7 +3067,12 @@ class MainWindow(QMainWindow):
         self._cache_label.setToolTip(f"{len(self._cache)} cached lists; {self._cache.row_count:,} rows")
 
 
-    def _bg_refresh(self, cid, cat, done=None, also_cancel=None) -> None:
+    def _release_bg_inflight(self, key, job_id=None) -> None:
+        entry = self._bg_inflight.get(key)
+        if entry is not None and (job_id is None or entry[0] == job_id):
+            self._bg_inflight.pop(key, None)
+
+    def _bg_refresh(self, cid, cat, done=None, also_cancel=None) -> int | None:
         """Fetch one list again in the background and save it. `done(ok)` is called once, with whether
         the saved copy was replaced (Reload all counts these). `also_cancel` is an extra event that stops
         the fetch (Reload all's own)."""
@@ -2713,64 +3081,105 @@ class MainWindow(QMainWindow):
                 or key == self._loading_key:
             if done is not None:
                 done(False)
-            return
-        if done is not None:
-            self._bg_done[key] = done
-        self._bg_inflight.add(key)
+            return None
+        self._bg_job_seq += 1
+        job_id = self._bg_job_seq
+        self._bg_inflight[key] = (job_id, done)
         epoch, generation = self._cache_epoch.get(cid, 0), self._cache_generation
         cancel = self._cache_event(cid)
         if also_cancel is not None:
             from .reloadall import EitherEvent
             cancel = EitherEvent(cancel, also_cancel)
         ch = self.host.channels[cid]
+        prev_rows = self._cache.peek(key)
+        recent = time.monotonic() - self._cat_ages.get(cid, float("-inf")) < self._CATEGORIES_REUSE_S
+
         def refresh():
+            if cancel.is_set():
+                return Result(Status.CANCELLED, message="Refresh cancelled")
             # The category list was fetched a moment ago (Reload all, another list of this feed): do not download
             # a whole directory again for every list; only a stale one is fetched afresh.
-            recent = time.monotonic() - self._cat_ages.get(cid, 0) < self._CATEGORIES_REUSE_S
             categories = self.host.call(cid, "update_categories" if recent else "refresh_categories",
                                         timeout=45, cancel_event=cancel, background=True)
+            if cancel.is_set() or getattr(categories, "status", None) == Status.CANCELLED:
+                return Result(Status.CANCELLED, message="Refresh cancelled")
             if not categories.ok:
                 return categories
-            if not recent:
-                self._cat_ages[cid] = time.monotonic()
-            rows, seen, errors = [], set(), []
-            offset, complete = 0, True
+            refreshed_cats = list(categories.data) if categories.data else None
+            rows, seen = [], set()
+            offset, pages = 0, 0
             while not cancel.is_set():
-                limit = getattr(ch, "page_size", None) if offset == 0 else getattr(ch, "page_batch_size", None)
-                result = self.host.call(cid, "update_streams_page", cat, offset, limit or self.ALL_LIMIT, None,
+                if pages >= self._MAX_PAGES:
+                    return Result(Status.PARTIAL, data=[], complete=False, errors=("Paging limit reached",))
+                limit = self._page_limit(ch, offset)
+                result = self.host.call(cid, "update_streams_page", cat, offset, limit, None,
                                         timeout=45, cancel_event=cancel, background=True)
+                if cancel.is_set() or getattr(result, "status", None) == Status.CANCELLED:
+                    return Result(Status.CANCELLED, message="Refresh cancelled")
                 if not result.ok:
                     return result
-                complete &= getattr(result, "complete", True)
-                errors.extend(getattr(result, "errors", ()) or ())
-                for row in result.data or []:
+                page_errors = tuple(getattr(result, "errors", ()) or ())
+                if not getattr(result, "complete", True) or page_errors:
+                    return Result(Status.PARTIAL, data=[], complete=False,
+                                  errors=page_errors or ("Partial results",))
+                page_rows = result.data or []
+                added = 0
+                for row in page_rows:
                     if row["url"] not in seen:
                         seen.add(row["url"])
                         rows.append(row)
+                        added += 1
+                pages += 1
                 more, next_offset = self._page_continuation(ch, cat, offset, result)
+                if more and offset > 0 and page_rows and added == 0:
+                    more = False
                 if not more:
-                    return Result(Status.OK, data=rows, complete=complete, errors=tuple(errors))
+                    cost = catalog_bytes(rows)
+                    unchanged = (prev_rows == rows) if prev_rows is not None else False
+                    payload = _BgRefreshPayload(
+                        rows=rows, cost=cost, unchanged=unchanged,
+                        categories=refreshed_cats, categories_fresh=not recent,
+                    )
+                    return Result(Status.OK, data=payload, complete=True, errors=())
                 if len(rows) >= self.ALL_LIMIT:
-                    return Result(Status.OK, data=rows[:self.ALL_LIMIT], complete=False,
+                    return Result(Status.PARTIAL, data=[], complete=False,
                                   errors=("Catalog limit reached",))
                 offset = next_offset
-            return Result(Status.ERROR, message="Refresh cancelled")
-        run_async(refresh, lambda result: self._apply_bg_refresh(key, result, epoch, generation),
-                  priority=10, cancelled=cancel)
+            return Result(Status.CANCELLED, message="Refresh cancelled")
+        run_async(
+            refresh,
+            lambda result: self._apply_bg_refresh(
+                key, result, epoch, generation, job_id=job_id, done=done, prev_rows=prev_rows
+            ),
+            priority=10,
+            cancelled=cancel,
+        )
+        return job_id
 
 
-    def _apply_bg_refresh(self, key, res, epoch=None, generation=None) -> None:
-        self._bg_inflight.discard(key)
-        done = self._bg_done.pop(key, None)
+    def _apply_bg_refresh(self, key, res, epoch=None, generation=None, job_id=None, done=None, prev_rows=None) -> None:
+        if job_id is not None:
+            entry = self._bg_inflight.get(key)
+            if entry is not None and entry[0] == job_id:
+                self._bg_inflight.pop(key, None)
+        else:
+            entry = self._bg_inflight.pop(key, None)
+            if done is None and entry is not None:
+                done = entry[1]
         cid, cat = key
-        if (self._closing or epoch is not None and epoch != self._cache_epoch.get(cid, 0)
-                or generation is not None and generation != self._cache_generation):
+        if (self._closing
+                or (epoch is not None and epoch != self._cache_epoch.get(cid, 0))
+                or (generation is not None and generation != self._cache_generation)):
+            if done is not None:
+                done(False)
+            return
+        if isinstance(res, CancelledError) or getattr(res, "status", None) == Status.CANCELLED:
             if done is not None:
                 done(False)
             return
         if not (getattr(res, "ok", False) and getattr(res, "complete", True)
                 and not getattr(res, "errors", ())):
-            if (self.current_channel, self.current_category) == key:
+            if (self.current_channel, self.current_category) == key and not self._view_search:
                 self._list_message("Showing saved stations — refresh incomplete; use Retry")
                 self._retry_button.show()
             if done is not None:
@@ -2778,15 +3187,42 @@ class MainWindow(QMainWindow):
             return
         if done is not None:
             done(True)
-        rows = res.data or []
-        unchanged = self._cache.get(key) == rows      # the same stations again: leave the list, its selection and its live songs alone
-        self._cache[key] = rows
+        if isinstance(res.data, _BgRefreshPayload):
+            payload = res.data
+            rows = payload.rows
+            cost = payload.cost
+            current_cached = self._cache.peek(key)
+            unchanged = payload.unchanged if current_cached is prev_rows else (current_cached == rows)
+            if payload.categories_fresh:
+                self._cat_ages[cid] = time.monotonic()
+            if payload.categories:
+                cats_changed = payload.categories != self._cat_cache.get(cid)
+                self._cat_cache[cid] = payload.categories
+                if cid not in self.INTERNAL_CHANNELS and (payload.categories_fresh or cats_changed):
+                    cat_cancel = self._cache_event(cid)
+                    run_cache(lambda c=list(payload.categories): self.config.cache_save(cid, "__categories__", c),
+                              lambda *_: None, key=(cid, "__categories__"), cancelled=cat_cancel)
+                if cid == self.current_channel and cats_changed:
+                    self._fill_categories(cid, payload.categories,
+                                          preferred=self.current_category or None,
+                                          fresh=False, preserve_view=True)
+        else:
+            rows = res.data or []
+            cost = None
+            unchanged = self._cache.peek(key) == rows      # the same stations again: leave the list, its selection and its live songs alone
+        admitted = self._cache.put(key, rows, cost=cost)
         self._save_catalog(cid, cat, rows)
         self._update_cache_label()
         if (self.current_channel, self.current_category) == key and key != self._loading_key and not self._view_search:
             if not unchanged:
                 self._replace_rows(rows, validated=True)
             self._list_message(f"{cat}: {'up to date' if unchanged else 'refreshed'} ({len(rows):,} stations)")
+        else:
+            ch = self.host.channels.get(cid)
+            if (self.current_channel == cid and not self._view_search and not unchanged
+                    and self.current_category == getattr(ch, "listeners_category", "")
+                    and cat == getattr(ch, "all_category", "") and key != self._loading_key):
+                self._render_listeners(cid, rows=None if admitted else rows)
 
 
     def _periodic_refresh(self) -> None:
@@ -2833,11 +3269,15 @@ class MainWindow(QMainWindow):
         tray = getattr(self, "_tray", None)
         if tray is None:
             return
-        from .tray import tray_icon, MUTED_EMOJI, emoji_icon
-        tray.setIcon(emoji_icon(MUTED_EMOJI) if self._muted else tray_icon(self.config))
+        from .tray import DEFAULT_TRAY_ICON, MUTED_EMOJI, emoji_icon, tray_icon
+        muted = bool(getattr(self, "_muted", False))
+        icon_key = MUTED_EMOJI if muted else self.config.get("tray_icon", DEFAULT_TRAY_ICON)
+        tray.setIcon(emoji_icon(MUTED_EMOJI) if muted else tray_icon(self.config))
+        prev = getattr(self, "_tray_state", None)
+        self._tray_state = (icon_key, prev[1] if prev is not None else tray.isVisible())
         sync = getattr(tray.contextMenu(), "sync_mute", None)
         if sync is not None:
-            sync(self._muted)
+            sync(muted)
         self._update_tray_np(getattr(self, "_tray_np_text", ""))
 
     def _nudge_volume(self, delta: int) -> None:
@@ -2906,14 +3346,24 @@ class MainWindow(QMainWindow):
         self.search.setFocus()
         self.search.selectAll()
 
+    def _set_stream_label(self, text: str) -> None:
+        if text != self._stream_label_text:
+            self._stream_label_text = text
+            self._stream_label.setText(text)
+
     def _update_stream_status(self) -> None:
-        self._sync_visualizer()
-        self._sync_selection_actions()
         errors = self.config.take_write_errors() if hasattr(self.config, "take_write_errors") else []
         if errors:
             self._status_error("Data could not be saved: " + self.config.redact("; ".join(errors)))
         try:
-            if self.player.is_playing:
+            playing = bool(self.player.is_playing)
+            self._sync_visualizer(playing=playing)
+            if playing or self._pending_play or self._playing_row or self.act_stop.isEnabled():
+                if self.isVisible() and not self.isMinimized():
+                    self._sync_selection_actions(playing=playing)
+                elif self.act_stop.isEnabled() != bool(self._pending_play or playing):
+                    self.act_stop.setEnabled(bool(self._pending_play or playing))
+            if playing:
                 title = self.player.now_playing()        # poll the live track (reliable)
                 if title and title != self._np_full:
                     self._on_nowplaying(title)           # updates player bar + the table cell
@@ -2923,21 +3373,41 @@ class MainWindow(QMainWindow):
                 meta = " / ".join(p for p in (f"{kbps}k" if kbps else "", codec) if p)
                 if meta and meta != self._np_meta:
                     self._np_meta = meta
-                    self._elide_np()                     # reflect it after the title in the bar too
+                    if self._playing_row and codec:
+                        self._np_state = ("playing", self._np_full, self._np_meta)
+                        self._elide_np()                 # reflect it after the title in the bar too
                 buf = self.player.buffer_percent()
                 if self._playing_row:
                     if isinstance(buf, (int, float)) and buf < 100:
-                        self.np_label.setText(f"Buffering — {self._np_full}")
+                        desired = ("buffering", self._np_full, "")
+                        if desired != self._np_state:
+                            self._np_state = desired
+                            self.np_label.setText(f"Buffering — {self._np_full}")
                     elif codec:
-                        self._elide_np()
+                        desired = ("playing", self._np_full, self._np_meta)
+                        if desired != self._np_state:
+                            self._np_state = desired
+                            self._elide_np()
                     else:
-                        self.np_label.setText(f"Connecting — {self._np_full}")
+                        desired = ("connecting", self._np_full, "")
+                        if desired != self._np_state:
+                            self._np_state = desired
+                            self.np_label.setText(f"Connecting — {self._np_full}")
                 bits = [b for b in (self._np_meta.strip(), f"buffer {buf}%" if buf is not None else "") if b]
-                self._stream_label.setText("▶ " + " · ".join(bits) if bits else "▶")
-                if self._stream_retries and time.monotonic() - self._play_started_at > 20:
-                    self._stream_retries = 0                  # it has played steadily: the next drop starts afresh
+                self._set_stream_label("▶ " + " · ".join(bits) if bits else "▶")
+                steady = (bool(codec)
+                          and (buf is None or (isinstance(buf, (int, float)) and buf >= 100))
+                          and not getattr(self.player, "_pre_paused", False))
+                if steady:
+                    if not self._play_steady_at:
+                        self._play_steady_at = time.monotonic()
+                    elif self._stream_retries and time.monotonic() - self._play_steady_at > 20:
+                        self._stream_retries = 0                  # it has played steadily: the next drop starts afresh
+                else:
+                    self._play_steady_at = 0.0
             else:
-                self._stream_label.setText("" if self.player.available else "⚠ no audio engine")
+                self._play_steady_at = 0.0
+                self._set_stream_label("" if self.player.available else "⚠ no audio engine")
                 if (not self._pending_play and self.btn_play.isChecked() and self._playing_row
                         and time.monotonic() - self._play_started_at > 1):
                     failure = getattr(self.player, 'playback_error', '')
@@ -2978,18 +3448,25 @@ class MainWindow(QMainWindow):
         Discord or trip its rate limit."""
         if self._discord_get() is None:                  # disabled / no App ID
             self._discord_pending = None
+            self._discord_timer.stop()
             return
         if action == "CLEAR":
             self._discord_pending = None
             self._discord_timer.stop()
-            self._discord.clear()
+            try:
+                self._discord.clear()
+            except Exception:  # noqa: BLE001 — presence must never disrupt playback
+                pass
             return
+        prev = self._discord_pending
+        if isinstance(prev, tuple) and len(prev) >= 3 and prev[2] and isinstance(action, tuple) and not action[2]:
+            action = (action[0], action[1], True)
         self._discord_pending = action
         elapsed = time.monotonic() - self._discord_last
         if elapsed >= self._DISCORD_MIN:
             self._discord_flush()
         elif not self._discord_timer.isActive():
-            self._discord_timer.start(int((self._DISCORD_MIN - elapsed) * 1000))
+            self._discord_timer.start(max(1, int((self._DISCORD_MIN - elapsed) * 1000)))
 
     def _discord_flush(self) -> None:
         action, self._discord_pending = self._discord_pending, None
@@ -3009,10 +3486,12 @@ class MainWindow(QMainWindow):
 
     def _tick_viz(self) -> None:
         """Drive the active visualization from the live audio levels (~30 fps). Never crash."""
-        if not self._visualizer_active():
+        if self._viz == "off" or self._closing or not self.isVisible() or self.isMinimized():
             return
         try:
-            levels = self.player.audio_levels() if self.player.is_playing else None
+            if not self.player.is_playing:
+                return
+            levels = self.player.audio_levels()
             if self._viz == "vu":
                 if levels:
                     self.vu.set_db(*levels)
@@ -3074,7 +3553,7 @@ class MainWindow(QMainWindow):
         self.model.set_rows([])
         self._list_message(f"Searching {channel.title} for “{query}”…")
         cat = self.current_category or getattr(channel, "all_category", "") or ""
-        self._load_page(cid, cat, 0, getattr(channel, "page_size", None) or self.ALL_LIMIT, self._load_gen)
+        self._load_page(cid, cat, 0, self._page_limit(channel, 0), self._load_gen)
 
 
     def _search_all_sources(self, query) -> None:
@@ -3094,7 +3573,8 @@ class MainWindow(QMainWindow):
         self._search_acc = {}
         self._search_pending = set(candidates)
         self._search_failures = {}
-        self._search_done = set()
+        self._search_pages = {}
+        self._search_capped = False
         self._back_button.show()
         self._cancel_button.show()
         self._list_message(f"Searching {len(candidates)} services…")
@@ -3138,8 +3618,13 @@ class MainWindow(QMainWindow):
         url = open_location(self, self.config.get("theme", "dark"))
         if not url:
             return
+        self._retry_token += 1
+        self._retry_pending = False
+        self._stream_retries = 0
+        self._play_cancel.set()
+        self._play_cancel = threading.Event()
         self._play_gen += 1
-        self._start_playback({"title": redact_url(url), "url": url}, None, self._play_gen)
+        self._start_playback({"title": redact_url(url), "url": url, "_source": "local"}, None, self._play_gen)
 
     def _add_local(self) -> None:
         from .dialogs import MAX_LOCAL_BATCH_URLS, new_station
@@ -3275,12 +3760,26 @@ class MainWindow(QMainWindow):
             return
         self._cache.clear()
         self._cat_cache.clear()
-        self._reload()
+        self._cat_ages.clear()
+        self._update_cache_label()
+        if self.current_channel and self.current_channel not in self.INTERNAL_CHANNELS:
+            self._reload()
+
+    def _on_data_imported(self) -> None:
+        if self._closing:
+            return
+        self._cache.clear()
+        self._cat_cache.clear()
+        self._cat_ages.clear()
+        self._update_cache_label()
+        if self.current_channel:
+            self._reload(ask_songs=False)
 
 
     def _open_options(self) -> None:
         from .options import OptionsDialog
         dlg = OptionsDialog(self.host, self.config, self, self.config.get("theme", "dark"))
+        self._active_options = dlg
         dlg.changed.connect(self._on_plugins_changed)
         dlg.visualization_changed.connect(self._set_visualization)
         dlg.volume_changed.connect(self.vol.setValue)
@@ -3292,25 +3791,52 @@ class MainWindow(QMainWindow):
         dlg.icons_clearing.connect(self._before_icons_clear)
         dlg.icons_cleared.connect(self._after_icons_clear)
         dlg.cache_cleared.connect(self._on_cache_cleared)       # disk cache cleared -> drop in-memory + reload
-        dlg.data_imported.connect(self._on_cache_cleared)       # backup imported -> refresh favourites/local
+        dlg.data_imported.connect(self._on_data_imported)       # backup imported -> refresh favourites/local without song hunt
         dlg.wallpaper_dim_changed.connect(self._wallpaper_widget.set_dim)
         dlg.wallpaper_changed.connect(self._on_wallpaper_changed)
         dlg.font_changed.connect(lambda: self._apply_appearance(self.config.get("theme", "dark")))
-        dlg.exec()
+        try:
+            dlg.exec()
+        finally:
+            if self._active_options is dlg:
+                self._active_options = None
+
+    def _icon_settings_key(self) -> tuple:
+        disabled = tuple(
+            cid for cid in sorted(self.host.channels)
+            if not self.config.get(f"stream_icons_{cid}", True)
+        )
+        return (self.config.icon_mode(), disabled)
 
     def _apply_general_settings(self) -> None:
         self._toggle_normalize(bool(self.config.get("normalize", False)))
         self._station_favicons = self.config.icon_mode() != "off"
         self._notifications = bool(self.config.get("notifications", True))
-        self.model.refresh_icons()           # flip station icons <-> service logo immediately
+        icon_key = self._icon_settings_key()
+        if icon_key != self._icon_settings_state:
+            self._icon_settings_state = icon_key
+            self.model.refresh_icons(roles=self.model.ICON_ONLY_ROLES)   # flip station icons <-> service logo immediately
         self._apply_tray()                   # tray icon / visibility may have changed
-        if self._discord_enabled():          # just turned on (or new App ID) -> show now if playing
-            if self.player.is_playing and self._playing_row:
-                self._discord_update(self._np_full or self._playing_row.get("title", ""),
-                                     self._playing_row.get("title", ""), reset=True)
-        elif self._discord is not None:      # turned off -> drop the presence + connection
-            self._discord.close()
-            self._discord = None
+        discord_on = self._discord_enabled()
+        was_on = self._discord_was_enabled
+        self._discord_was_enabled = discord_on
+        if discord_on:                       # just turned on -> show now if playing
+            if not was_on and self.player.is_playing and self._playing_row:
+                station = self._playing_row.get("title", "")
+                track = self._np_full if (self._np_full and self._np_full != station) else ""
+                if track:
+                    self._discord_update(track, station, reset=True)
+                else:
+                    self._discord_update(station, self._playing_row.get("genre") or "Internet radio", reset=True)
+        else:
+            self._discord_timer.stop()
+            self._discord_pending = None
+            if self._discord is not None:    # turned off -> drop the presence + connection
+                try:
+                    self._discord.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                self._discord = None
 
     def _on_plugins_changed(self) -> None:
         self._populate_channels()
@@ -3356,9 +3882,10 @@ class MainWindow(QMainWindow):
         """Persist window size/position + table column widths/order to config."""
         import base64
         try:
-            self.config.set("window_geometry",
-                            base64.b64encode(self.saveGeometry().data()).decode("ascii"))
-            self.config.set("pane_sizes", self._split.sizes())
+            if self.isVisible():
+                self.config.set("window_geometry",
+                                base64.b64encode(self.saveGeometry().data()).decode("ascii"))
+                self.config.set("pane_sizes", self._split.sizes())
             self.config.set("column_state",
                             base64.b64encode(self.table.horizontalHeader().saveState().data()).decode("ascii"))
             snapshot = self.config.settings_snapshot()
@@ -3392,8 +3919,13 @@ class MainWindow(QMainWindow):
     def _toggle_window(self) -> None:
         """Tray left-click / Show-Hide: restore+raise if hidden or minimised, else hide."""
         if self.isVisible() and not self.isMinimized():
+            if self._layout_timer.isActive():
+                self._layout_timer.stop()
+                self._save_column_layout()
+            self._save_layout()
             self.hide()
             self._sync_visualizer()
+            self._refresh_tray_menu()
         else:
             if self.windowState() & Qt.WindowMaximized:
                 self.showMaximized()                 # it comes back as it was left, not shrunk to its normal size
@@ -3402,6 +3934,7 @@ class MainWindow(QMainWindow):
             self.raise_()
             self.activateWindow()
             self._sync_visualizer()
+            self._refresh_tray_menu()
 
     def _quit(self) -> None:
         """Really exit (tray Quit / Ctrl+Q), bypassing close-to-tray."""
@@ -3410,12 +3943,28 @@ class MainWindow(QMainWindow):
 
     def _apply_tray(self) -> None:
         """Re-apply the tray icon + visibility after an Options change."""
+        enabled = bool(self.config.get("tray_enabled", True))
         tray = getattr(self, "_tray", None)
         if tray is None:
-            return
-        from .tray import tray_icon, MUTED_EMOJI, emoji_icon
-        tray.setIcon(emoji_icon(MUTED_EMOJI) if getattr(self, "_muted", False) else tray_icon(self.config))
-        tray.setVisible(bool(self.config.get("tray_enabled", True)))
+            if not enabled:
+                return
+            from .tray import build_tray
+            tray = build_tray(self, self.host, self.player)
+            if tray is None:
+                return
+            self._tray = tray
+            self._tray_state = None
+            self._refresh_tray_mute()
+            self._refresh_tray_menu()
+        from .tray import DEFAULT_TRAY_ICON, MUTED_EMOJI, emoji_icon, tray_icon
+        muted = bool(getattr(self, "_muted", False))
+        icon_key = MUTED_EMOJI if muted else self.config.get("tray_icon", DEFAULT_TRAY_ICON)
+        prev = getattr(self, "_tray_state", None)
+        if prev is None or prev[0] != icon_key:
+            tray.setIcon(emoji_icon(MUTED_EMOJI) if muted else tray_icon(self.config))
+        if tray.isVisible() != enabled:
+            tray.setVisible(enabled)
+        self._tray_state = (icon_key, enabled)
 
     def _update_tray_np(self, text: str) -> None:
         tray = getattr(self, "_tray", None)
@@ -3438,7 +3987,7 @@ class MainWindow(QMainWindow):
             return
         from .tray import compose_header
         row = self._playing_row
-        playing = bool(row)
+        playing = bool(row or self._pending_play)
         service = ""
         bitrate, codec = 0, ""
         is_fav = False
@@ -3457,9 +4006,12 @@ class MainWindow(QMainWindow):
         song = clean_icy_title(self._np_full or "") if row else ""
         if song == (row or {}).get("title"):
             song = ""                                  # nothing announced yet: the station name is the title
+        station_title = (row or {}).get("title", "") or (
+            f"Resolving {self._pending_play_title}…" if self._pending_play_title else ""
+        )
         apply_state({"playing": playing, "can_resume": bool(self._last_row), "is_fav": is_fav,
                      "visible": bool(self.isVisible() and not self.isMinimized()),
-                     "header": compose_header(playing, song, (row or {}).get("title", ""), service, bitrate, codec)})
+                     "header": compose_header(playing, song, station_title, service, bitrate, codec)})
 
     def _toggle_playing_favourite(self) -> None:
         """The tray's 'Favorite this station': the station that is playing, whatever list is on screen."""
@@ -3513,7 +4065,7 @@ class MainWindow(QMainWindow):
     def _search_source_page(self, gen, cid, query, offset):
         ch = self.host.channels[cid]
         category = getattr(ch, "all_category", "") or ""
-        limit = (getattr(ch, "page_size", None) if not offset else getattr(ch, "page_batch_size", None)) or self.ALL_LIMIT
+        limit = self._page_limit(ch, offset)
         cancel = self._load_cancel
         run_async(lambda: self.host.call(cid, "update_streams_page", category, offset, limit, query,
                                          timeout=45, cancel_event=cancel),
@@ -3527,35 +4079,55 @@ class MainWindow(QMainWindow):
             self._search_failures[cid] = self.config.redact(getattr(result, "message", str(result)))
             self._search_pending.discard(cid)
         else:
+            page_rows = result.data or []
             new = []
-            for row in result.data or []:
+            capped = False
+            for row in page_rows:
                 if len(self._search_acc) >= self.ALL_LIMIT:
-                    self._search_failures[cid] = "Result limit reached; refine the search"
+                    capped = True
                     break
                 if row["url"] not in self._search_acc:
                     row = dict(row)
                     row.setdefault("_source", cid)
                     self._search_acc[row["url"]] = row
                     new.append(row)
-            self.model.append_rows(new, validated=True)
-            self._apply_column_visibility()
+            if new:
+                self.model.append_rows(new, validated=True)
+                self._apply_column_visibility()
+            pages = self._search_pages.get(cid, 0) + 1
+            self._search_pages[cid] = pages
             errors = getattr(result, "errors", ()) or ()
             if errors or not getattr(result, "complete", True):
                 self._search_failures[cid] = self.config.redact("; ".join(errors) or "Partial results")
             more, next_offset = self._page_continuation(ch, getattr(ch, "all_category", "") or "", offset, result)
-            if more and len(self._search_acc) < self.ALL_LIMIT:
+            if more and offset > 0 and page_rows and not new:
+                more = False
+            if more and pages >= self._MAX_PAGES:
+                more = False
+                self._search_failures[cid] = "Paging limit reached; refine the search"
+            if more and not capped and len(self._search_acc) < self.ALL_LIMIT:
                 self._search_source_page(gen, cid, query, next_offset)
             else:
                 self._search_pending.discard(cid)
-                if more:
-                    self._search_failures[cid] = "Result limit reached; refine the search"
+                if capped or more:
+                    self._search_capped = True
         pending, failed = len(self._search_pending), len(self._search_failures)
+        if not pending:
+            if not failed:
+                self._search_acc.clear()
+            if self._panel_refresh_pending:
+                self._panel_refresh_pending = False
+                self._refresh_columns_panel()
         text = f"{self.model.rowCount():,} results"
         if pending:
             text += f"; {pending} services searching…"
         if failed:
             names = ", ".join(self.host.channels[c].title for c in self._search_failures)
             text += f"; {failed} services unavailable or partial: {names}"
+            if self._search_capped:
+                text += "; result limit reached"
+        elif self._search_capped:
+            text += " (result limit reached; refine the search)"
         elif not pending and not self.model.rowCount():
             text = "No matching stations — try a different search"
         self._list_message(text)
@@ -3571,10 +4143,14 @@ class MainWindow(QMainWindow):
             failed = tuple(self._search_failures)
             self._search_failures.clear()
             self._search_pending = set(failed)
+            self._search_capped = False
+            if not self._search_acc and self.model.rowCount():
+                self._search_acc = {r["url"]: r for r in self.model.rows() if r.get("url")}
             self._retry_button.hide()
             self._cancel_button.show()
             self._list_message(f"Retrying {len(failed)} services; keeping previous results…")
             for cid in failed:
+                self._search_pages.pop(cid, None)
                 if self.host.health[cid].auto_disabled:
                     self.host.set_enabled(cid, True)
                 self._search_source_page(self._load_gen, cid, self._search_query, 0)
@@ -3598,6 +4174,7 @@ class MainWindow(QMainWindow):
         self._load_complete = True
         self._load_errors = []
         self._load_notes = []
+        self._load_pages = 0
         self._retain_during_load = False
         self._fresh_rows = []
         self._fresh_seen = set()
@@ -3605,6 +4182,8 @@ class MainWindow(QMainWindow):
         self._search_pending = set()
         self._search_failures = {}
         self._search_acc = {}
+        self._search_pages = {}
+        self._search_capped = False
         if hasattr(self, "_cancel_button"):
             self._cancel_button.hide()
             self._retry_button.hide()
@@ -3617,15 +4196,28 @@ class MainWindow(QMainWindow):
         self._reload_all_job.start()
 
     def _cancel_load(self, *_):
-        if self._reload_all_job is not None and self._reload_all_job.running:
+        reload_all = self._reload_all_job is not None and self._reload_all_job.running
+        if reload_all:
             self._reload_all_job.cancel()
         self._load_cancel.set()
         self._load_gen += 1
         self._next_channel_gen()
+        self._cancel_song_hunt()
         self._loading_key = None
         self._refreshing = False
+        self._retain_during_load = False
+        self._fresh_rows = []
+        self._fresh_seen = set()
+        self._pending_restore = None
+        self._search_pending.clear()
+        self._search_acc.clear()
+        self._search_pages.clear()
         self._cancel_button.hide()
-        self._list_message("Loading cancelled — displayed stations remain usable")
+        if self._panel_refresh_pending:
+            self._panel_refresh_pending = False
+            self._refresh_columns_panel()
+        if not reload_all:
+            self._list_message("Loading cancelled — displayed stations remain usable")
 
     @staticmethod
     def _page_continuation(channel, category, offset, result):
@@ -3649,16 +4241,21 @@ class MainWindow(QMainWindow):
         self._cache_epoch[cid] = self._cache_epoch.get(cid, 0) + 1
         self._cache_event(cid).set()
         self._cache_events[cid] = threading.Event()
-        self._bg_inflight = {key for key in self._bg_inflight if key[0] != cid}
+        self._bg_inflight = {key: val for key, val in self._bg_inflight.items() if key[0] != cid}
 
     def _save_catalog(self, cid, cat, rows):
         cancel = self._cache_event(cid)
-        run_cache(lambda snapshot=list(rows): self.config.cache_save(cid, cat, snapshot, trusted=True),
-                  lambda *_: None, key=(cid, cat), cancelled=cancel)
+        if self._is_local_files(cid):
+            work = lambda snapshot=list(rows): self.config.cache_save(cid, cat, snapshot, trusted=True, local=True)
+        else:
+            work = lambda snapshot=list(rows): self.config.cache_save(cid, cat, snapshot, trusted=True)
+        run_cache(work, lambda *_: None, key=(cid, cat), cancelled=cancel)
 
     def _before_cache_clear(self):
         if self._closing:
             return
+        if self._reload_all_job is not None and self._reload_all_job.running:
+            self._reload_all_job.shutdown()
         self._cache_generation += 1
         self._reset_load()
         self._load_gen += 1
@@ -3667,23 +4264,52 @@ class MainWindow(QMainWindow):
             self._invalidate_source(cid)
         self._cache.clear()
         self._cat_cache.clear()
+        self._cat_ages.clear()
+        self._update_cache_label()
 
     def _trim_icons(self, cache):
         while len(cache) > 512:
             cache.popitem(last=False)
         while len(self._icon_retry_at) > 1024:
-            self._icon_retry_at.popitem(last=False)
+            old_key, _due = self._icon_retry_at.popitem(last=False)
+            self._icon_retry_counts.pop(old_key, None)
 
     def _icon_failed(self, kind, url, result):
-        delay = 2 if isinstance(result, BaseException) else 60
-        self._icon_retry_at[(kind, url)] = time.monotonic() + delay
+        if not isinstance(result, BaseException):
+            return
+        key = (kind, url)
+        attempts = self._icon_retry_counts.get(key, 0) + 1
+        if attempts > len(self._ICON_RETRY_BACKOFF_S):
+            self._icon_retry_at.pop(key, None)
+            self._icon_retry_counts.pop(key, None)
+            cache = self._station_icons if kind == "station" else self._derived_icons
+            cache[url] = "miss"
+            self._trim_icons(cache)
+            return
+        self._icon_retry_counts[key] = attempts
+        delay = self._ICON_RETRY_BACKOFF_S[attempts - 1]
+        self._icon_retry_at[key] = time.monotonic() + delay
         self._trim_icons(self._station_icons)
         self._trim_icons(self._derived_icons)
-        QTimer.singleShot(delay * 1000, self._retry_visible_icons)
+        self._schedule_icon_retry_timer()
+
+    def _schedule_icon_retry_timer(self) -> None:
+        if self._closing or not self._icon_retry_at:
+            return
+        soonest = min(self._icon_retry_at.values())
+        wait_ms = max(50, int((soonest - time.monotonic()) * 1000))
+        if not self._icon_retry_timer.isActive() or wait_ms < self._icon_retry_timer.remainingTime():
+            self._icon_retry_timer.start(wait_ms)
 
     def _retry_visible_icons(self):
-        if not self._closing:
+        if self._closing:
+            return
+        now = time.monotonic()
+        if any(due <= now for due in self._icon_retry_at.values()):
             self.table.viewport().update()
+        future = [due for due in self._icon_retry_at.values() if due > now]
+        if future:
+            self._icon_retry_timer.start(max(50, int((min(future) - now) * 1000)))
 
     def _cancel_pending_icons(self):
         self._icon_cancel.set()
@@ -3700,11 +4326,15 @@ class MainWindow(QMainWindow):
         self._icon_cancel.set()
         self._icon_cancel = threading.Event()
         self._icon_epoch += 1
+        self._icon_retry_timer.stop()
+        self._favicon_retry_timer.stop()
+        self._favicon_retry_cids.clear()
         if hasattr(self.config, "invalidate_icons"):
             self.config.invalidate_icons()
         self._station_icons.clear()
         self._derived_icons.clear()
         self._icon_retry_at.clear()
+        self._icon_retry_counts.clear()
         self._favicons.clear()
         self._svc_icons.clear()
 
@@ -3742,13 +4372,14 @@ class MainWindow(QMainWindow):
         self.config.save_settings()
         self._apply_column_visibility()
 
-    def _sync_selection_actions(self):
+    def _sync_selection_actions(self, playing=None):
         row = self._selected_row()
         bm = self.host.channels.get("bookmarks")
         self.act_fav.setEnabled(bool(row and bm))
         self.act_fav.setChecked(bool(row and bm and bm.is_favourite(row["url"])))
         self.act_play.setEnabled(bool(row))
-        self.act_stop.setEnabled(bool(self._pending_play or self.player.is_playing))
+        is_playing = self.player.is_playing if playing is None else playing
+        self.act_stop.setEnabled(bool(self._pending_play or is_playing))
 
     def _view_position(self):
         row = self._selected_row()
@@ -3769,12 +4400,13 @@ class MainWindow(QMainWindow):
         self._apply_column_visibility()
         self._restore_view_position(position)
 
-    def _visualizer_active(self):
-        return (self._viz != "off" and self.isVisible() and not self.isMinimized()
-                and bool(self.player.is_playing) and not self._closing)
+    def _visualizer_active(self, playing=None):
+        if self._viz == "off" or self._closing or not self.isVisible() or self.isMinimized():
+            return False
+        return bool(self.player.is_playing if playing is None else playing)
 
-    def _sync_visualizer(self):
-        active = self._visualizer_active()
+    def _sync_visualizer(self, playing=None):
+        active = self._visualizer_active(playing=playing)
         if active and not self._vu_timer.isActive():
             self._vu_timer.start(33)
         elif not active and self._vu_timer.isActive():
@@ -3789,6 +4421,7 @@ class MainWindow(QMainWindow):
         super().showEvent(event)
         if hasattr(self, "_vu_timer"):
             self._sync_visualizer()
+            self._refresh_tray_menu()
         if getattr(self, "_refresh_due", False):
             QTimer.singleShot(1500, self._periodic_refresh)     # the refresh that came due while hidden
 
@@ -3796,11 +4429,13 @@ class MainWindow(QMainWindow):
         super().hideEvent(event)
         if hasattr(self, "_vu_timer"):
             self._sync_visualizer()
+            self._refresh_tray_menu()
 
     def changeEvent(self, event):
         super().changeEvent(event)
         if hasattr(self, "_vu_timer"):
             self._sync_visualizer()
+            self._refresh_tray_menu()
             if getattr(self, "_refresh_due", False) and not self.isMinimized() and self.isVisible():
                 QTimer.singleShot(1500, self._periodic_refresh)
 
@@ -3812,10 +4447,33 @@ class MainWindow(QMainWindow):
         if (not getattr(self, "_really_quit", False)
                 and self.config.get("tray_close", False)
                 and tray is not None and tray.isVisible()):
+            if self._layout_timer.isActive():
+                self._layout_timer.stop()
+                self._save_column_layout()
+            self._save_layout()
             e.ignore()                   # close-to-tray: hide + keep playing; Quit from the tray menu
             self.hide()
+            self._refresh_tray_menu()
             return
         if not self._close_waiting:
+            if self._layout_timer.isActive():
+                self._layout_timer.stop()
+                self._save_column_layout()
+            if self._columns_panel is not None:
+                self._columns_panel.flush_filter()
+            if self._song_window is not None:
+                try:
+                    self._song_window.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            opt = getattr(self, "_active_options", None)
+            if opt is not None:
+                mark = getattr(opt, "_mark_closed", None)
+                if callable(mark):
+                    try:
+                        mark()
+                    except Exception:  # noqa: BLE001
+                        pass
             self._song_history.flush_if_dirty()           # a song that failed to save is tried again; the rest is already queued
             self._save_layout()
             if hasattr(self.config, "retry_failed_writes"):
@@ -3826,6 +4484,9 @@ class MainWindow(QMainWindow):
             # The window stays interactive while storage drains. Capture edits
             # such as volume/layout that normally save only when closing, while
             # leaving an unchanged pending snapshot alone on every timer tick.
+            if self._layout_timer.isActive():
+                self._layout_timer.stop()
+                self._save_column_layout()
             self._save_layout(only_if_changed=True)
         if any(not event.is_set() for event in self._secret_saves):
             e.ignore()
@@ -3861,19 +4522,27 @@ class MainWindow(QMainWindow):
         for cancel in tuple(getattr(self, "_export_cancels", ())):
             cancel.set()
         self._load_cancel.set()
+        self._cat_cancel.set()
         self._play_cancel.set()
         self._icon_cancel.set()
+        self._wallpaper_gen += 1
+        self._wallpaper_cancel.set()
+        self._cancel_song_hunt()
         if self._reload_all_job is not None:
             self._reload_all_job.shutdown()
         for event in self._cache_events.values():
             event.set()
         self._play_gen += 1
         self._load_gen += 1
+        sb = getattr(self, "_side_buttons", None)
+        if sb is not None:
+            sb.detach()
         mk = getattr(self, "_media_keys", None)
         if mk is not None:
             mk.uninstall()               # release the global media-key grab
         for t in (self._vu_timer, self._stats_timer, self._refresh_timer,
-                  self._discord_timer, self._search_timer, self._icon_refresh):
+                  self._discord_timer, self._search_timer, self._icon_refresh,
+                  self._layout_timer, self._icon_retry_timer, self._favicon_retry_timer):
             t.stop()                     # no stray ticks hitting a torn-down player during teardown
         # stop audio IMMEDIATELY on close so nothing keeps playing after the window's gone
         try:
