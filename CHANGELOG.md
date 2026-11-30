@@ -2,12 +2,16 @@
 
 Changes to StreamTuner-NG, newest first. Dated releases use Pacific time.
 
-## 1.6.0 — Unreleased
+## [1.6.0](https://github.com/IronWolve/StreamTuner-ng/releases/tag/v1.6.0) — 2026-11-30
 
 - Redesigned the tray menu with grouped controls, a now-playing header, outline icons, and a Show / Hide action that follows the window state.
 - Added Favorite this station to the tray menu.
 - Show public AudioAddict stream addresses in station views.
 - Renamed bundled themes and palettes, including Deep Plum, Polar Slate, Midnight Violet, and Warm Charcoal.
+- Fixed tray-resident sessions exiting or becoming unresponsive after dialogs close, routed global media hotkeys through a dedicated receiver, and kept tray tooltips and playback state in sync across station switches and window hides.
+- Accelerated sorting, filtering, column fitting, and type-ahead on large station lists, lowered spectrogram and level-meter idle work, and deferred Options font enumeration until the Themes tab is opened.
+- Improved playback reliability with automatic reconnects on resolved streams, synchronized pre-roll teardown, non-UTF-8 track title decoding, and better isolation between active searches, reloads, and background refreshes.
+- Hardened settings, favorites, song history, cache, and theme storage against clobbering unreadable or symlinked files, reused TLS state across requests, and fixed paging, failover, and parser edge cases across directory providers.
 
 ## [1.5.4](https://github.com/IronWolve/StreamTuner-ng/releases/tag/v1.5.4) — 2026-11-09
 
