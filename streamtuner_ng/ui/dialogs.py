@@ -14,7 +14,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QDialog, QFrame, QGraphicsDropShadowEffect, QGridLayout, QHBoxLayout,
-    QLabel, QLineEdit, QPlainTextEdit, QPushButton, QSizeGrip, QVBoxLayout, QWidget,
+    QLabel, QLineEdit, QPlainTextEdit, QPushButton, QScrollArea, QSizeGrip, QVBoxLayout, QWidget,
 )
 
 BORDER = "rgb(120,120,120)"   # the standard grey border for boxes
@@ -26,14 +26,30 @@ def _card_colors(mode: str) -> tuple[str, str]:
     return theme.dialog_colors(mode)
 
 
+class _InfoScrollArea(QScrollArea):
+    """Scroll area with a bounded initial height so Station Info buttons stay on-screen."""
+
+    def __init__(self, pref_h: int, max_h: int):
+        super().__init__()
+        self._pref_h = pref_h
+        self._max_h = max_h
+        self.setMaximumHeight(max_h)
+
+    def sizeHint(self):
+        hint = super().sizeHint()
+        hint.setHeight(min(max(self._pref_h + 8, 60), self._max_h))
+        return hint
+
+
 class StyledDialog(QDialog):
     """Frameless dialog rendered as a bordered card with a drop shadow."""
 
-    def __init__(self, parent=None, title: str = "", mode: str = "dark"):
+    def __init__(self, parent=None, title: str = "", mode: str = "dark", bounds_name: str | None = None):
         super().__init__(parent)
         self.mode = mode
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.Dialog)
         self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setAttribute(Qt.WA_QuitOnClose, False)
         bg, self.text_col = _card_colors(mode)
 
         outer = QVBoxLayout(self)
@@ -56,16 +72,20 @@ class StyledDialog(QDialog):
         self.body.setSpacing(12)
         if title:
             t = QLabel(f"<b>{escape(title)}</b>")
+            t.setProperty("stRole", "title")
             t.setStyleSheet(f"font-size:16px; color:{self.text_col};")
             self.body.addWidget(t)
         self._drag = None
         self._title = title
+        self._explicit_bounds_name = bounds_name
         self._grip = QSizeGrip(self)                       # drag the corner to resize; the size is remembered
         self._grip.setFixedSize(18, 18)
         self._grip.raise_()
 
     def _bounds_name(self) -> str:
         """Which kind of dialog this is, for remembering its size and place."""
+        if self._explicit_bounds_name:
+            return self._explicit_bounds_name
         import re
         name = re.sub(r"[^a-z0-9]+", "_", (self._title or type(self).__name__).lower()).strip("_")
         return f"dialog_{name[:40] or 'dialog'}"
@@ -107,8 +127,20 @@ class StyledDialog(QDialog):
             f"#dialogCard {{ background: {bg}; border: 1px solid {BORDER}; border-radius: 12px; }}"
         )
         for widget in self.findChildren(QWidget):
+            role = widget.property("stRole")
+            if role == "muted":
+                continue
+            if role == "title":
+                widget.setStyleSheet(f"font-size:16px; color:{self.text_col};")
+                continue
+            if role == "mono":
+                widget.setStyleSheet(f"font-family: monospace; color:{self.text_col};")
+                continue
+            if role == "primary":
+                widget.setStyleSheet(f"color:{self.text_col};")
+                continue
             sheet = widget.styleSheet()
-            if old_text in sheet:
+            if old_text and old_text in sheet:
                 widget.setStyleSheet(sheet.replace(old_text, self.text_col))
 
     # frameless windows can't be moved by a title bar -> let the card drag the dialog
@@ -130,7 +162,7 @@ class StyledDialog(QDialog):
 
 def new_station(parent, mode: str):
     """Collect one named stream or a newline-separated batch for Local."""
-    dlg = StyledDialog(parent, "Add Stations to Local", mode)
+    dlg = StyledDialog(parent, "Add Stations to Local", mode, bounds_name="dialog_add_stations_to_local")
     dlg.card.setMinimumWidth(480)
     name = QLineEdit()
     name.setObjectName("localStationName")
@@ -164,6 +196,7 @@ def new_station(parent, mode: str):
     dlg.body.addWidget(batch_label)
     dlg.body.addWidget(batch_urls)
     for label in (name_label, url_label, batch_label):
+        label.setProperty("stRole", "primary")
         label.setStyleSheet(f"color:{dlg.text_col};")
     batch_urls.hide()
     ok, cancel = QPushButton("Add"), QPushButton("Cancel")
@@ -173,6 +206,7 @@ def new_station(parent, mode: str):
     problem = QLabel()
     problem.setTextFormat(Qt.PlainText)
     problem.setWordWrap(True)
+    problem.setProperty("stRole", "primary")
     problem.setStyleSheet(f"color:{dlg.text_col};")
     dlg.body.addWidget(problem)
 
@@ -227,10 +261,11 @@ def new_station(parent, mode: str):
 
 def info(parent, mode: str, title: str, text: str) -> None:
     """Styled information popup (replaces QMessageBox.information)."""
-    dlg = StyledDialog(parent, title, mode)
+    dlg = StyledDialog(parent, title, mode, bounds_name="dialog_info")
     lbl = QLabel(text)
     lbl.setTextFormat(Qt.PlainText)
     lbl.setWordWrap(True)
+    lbl.setProperty("stRole", "primary")
     lbl.setStyleSheet(f"color:{dlg.text_col};")
     dlg.body.addWidget(lbl)
     close = QPushButton("Close")
@@ -241,24 +276,30 @@ def info(parent, mode: str, title: str, text: str) -> None:
 
 def log_viewer(parent, mode: str, title: str, text: str, empty: str, on_clear=None) -> None:
     """Scrollable, selectable log with Copy and Clear — for plugin authors debugging a script."""
-    dlg = StyledDialog(parent, title, mode)
+    dlg = StyledDialog(parent, title, mode, bounds_name="log_viewer")
     dlg.card.setMinimumWidth(680)
     view = QPlainTextEdit()
     view.setReadOnly(True)
     view.setLineWrapMode(QPlainTextEdit.NoWrap)
     view.setMinimumHeight(300)
+    view.setProperty("stRole", "mono")
     view.setStyleSheet(f"font-family: monospace; color:{dlg.text_col};")
+    has_log = bool(text)
     view.setPlainText(text or empty)
     view.verticalScrollBar().setValue(view.verticalScrollBar().maximum())   # newest entries last
     dlg.body.addWidget(view)
     copy, clear, close = QPushButton("Copy"), QPushButton("Clear"), QPushButton("Close")
 
     def do_copy():
-        QApplication.clipboard().setText(view.toPlainText() if text else "")
+        QApplication.clipboard().setText(view.toPlainText() if has_log else "")
+
     def do_clear():
+        nonlocal has_log
         if on_clear:
             on_clear()
+        has_log = False
         view.setPlainText(empty)
+
     copy.clicked.connect(do_copy)
     clear.clicked.connect(do_clear)
     close.clicked.connect(dlg.accept)
@@ -268,11 +309,12 @@ def log_viewer(parent, mode: str, title: str, text: str, empty: str, on_clear=No
 
 def confirm(parent, mode: str, title: str, text: str) -> bool:
     """Styled Yes / Cancel confirmation. Returns True only if confirmed."""
-    dlg = StyledDialog(parent, title, mode)
+    dlg = StyledDialog(parent, title, mode, bounds_name="dialog_confirm")
     dlg.card.setMinimumWidth(360)
     lbl = QLabel(text)
     lbl.setTextFormat(Qt.PlainText)
     lbl.setWordWrap(True)
+    lbl.setProperty("stRole", "primary")
     lbl.setStyleSheet(f"color:{dlg.text_col};")
     dlg.body.addWidget(lbl)
     cancel, yes = QPushButton("Cancel"), QPushButton("Yes")
@@ -286,7 +328,7 @@ def station_info(parent, mode: str, row: dict, extra_labels: dict | None = None,
                  extra_types: dict | None = None) -> None:
     """Styled per-station info card: Name / Genre / Bitrate·Codec / Country / URL, one
     per line (selectable), with a Copy URL button."""
-    dlg = StyledDialog(parent, row.get("title", "Station"), mode)
+    dlg = StyledDialog(parent, row.get("title") or "Station", mode, bounds_name="station_info")
     dlg.card.setMinimumWidth(500)          # a wide rectangle — let long URLs breathe
     codec = (row.get("format", "") or "").replace("audio/", "").replace("mpeg", "mp3")
     bitcodec = " · ".join(p for p in (f"{row['bitrate']}k" if row.get("bitrate") else "", codec) if p)
@@ -314,16 +356,21 @@ def station_info(parent, mode: str, row: dict, extra_labels: dict | None = None,
         if (extra_types or {}).get(key) == "date":
             value = local_stamp(value)                     # kept as UTC underneath, shown in the computer's time
         fields.insert(len(fields) - 2, (label, value))
-    grid = QGridLayout()
+    content = QWidget()
+    content.setAutoFillBackground(False)
+    grid = QGridLayout(content)
+    grid.setContentsMargins(0, 0, 0, 0)
     grid.setHorizontalSpacing(14)
     r = 0
     for key, val in fields:
         if not str(val).strip():
             continue
-        k = QLabel(f"<b>{key}</b>")
+        k = QLabel(f"<b>{escape(str(key))}</b>")
+        k.setProperty("stRole", "primary")
         k.setStyleSheet(f"color:{dlg.text_col};")
         v = QLabel(display_url(str(val)) if key in ("URL", "Homepage") else str(val))
         v.setTextFormat(Qt.PlainText)
+        v.setProperty("stRole", "primary")
         v.setStyleSheet(f"color:{dlg.text_col};")
         v.setWordWrap(True)
         v.setTextInteractionFlags(Qt.TextSelectableByMouse)
@@ -331,7 +378,19 @@ def station_info(parent, mode: str, row: dict, extra_labels: dict | None = None,
         grid.addWidget(v, r, 1)
         r += 1
     grid.setColumnStretch(1, 1)
-    dlg.body.addLayout(grid)
+    screen = (parent.screen() if parent is not None and hasattr(parent, "screen") else None) or QApplication.primaryScreen()
+    max_h = min(520, max(220, screen.availableGeometry().height() - 240)) if screen is not None else 480
+    pref_h = content.heightForWidth(448) if content.hasHeightForWidth() else content.sizeHint().height()
+    if pref_h <= 0:
+        pref_h = content.sizeHint().height()
+    scroll = _InfoScrollArea(pref_h, max_h)
+    scroll.setWidgetResizable(True)
+    scroll.setFrameShape(QFrame.NoFrame)
+    scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+    scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+    scroll.viewport().setAutoFillBackground(False)
+    scroll.setWidget(content)
+    dlg.body.addWidget(scroll, 1)
     copy = QPushButton("Copy URL")
     copy.clicked.connect(lambda: QApplication.clipboard().setText(copy_url(row.get("url", ""))))
     close = QPushButton("Close")
@@ -354,8 +413,9 @@ def station_info(parent, mode: str, row: dict, extra_labels: dict | None = None,
 
 def open_location(parent, mode: str):
     """Styled 'Open Location' dialog — enter a stream URL to play. Returns url or None."""
-    dlg = StyledDialog(parent, "Open Location", mode)
+    dlg = StyledDialog(parent, "Open Location", mode, bounds_name="dialog_open_location")
     lbl = QLabel("Enter a stream URL to play:")
+    lbl.setProperty("stRole", "primary")
     lbl.setStyleSheet(f"color:{dlg.text_col};")
     url = QLineEdit()
     url.setPlaceholderText("http://…  (mp3 / aac / ogg / pls / m3u)")
@@ -363,15 +423,21 @@ def open_location(parent, mode: str):
     dlg.body.addWidget(lbl)
     dlg.body.addWidget(url)
     play, cancel = QPushButton("Play"), QPushButton("Cancel")
+    play.setDefault(True)
     problem = QLabel()
     problem.setTextFormat(Qt.PlainText)
+    problem.setWordWrap(True)
+    problem.setProperty("stRole", "primary")
+    problem.setStyleSheet(f"color:{dlg.text_col};")
     dlg.body.addWidget(problem)
 
     def submit():
+        problem.clear()
         if valid_url(url.text().strip(), token=False):
             dlg.accept()
         else:
             problem.setText("Enter a supported HTTP(S), ICY or MMSH network stream URL.")
+            url.setFocus()
 
     play.clicked.connect(submit)
     cancel.clicked.connect(dlg.reject)

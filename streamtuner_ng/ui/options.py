@@ -58,8 +58,14 @@ class OptionsDialog(StyledDialog):
     wallpaper_dim_changed = Signal(int) # opacity-only update; must not reload or rescale the image
     font_changed = Signal()      # emitted when the app font family/size changes
 
+    _THEMES_WIDGET_ATTRS = frozenset((
+        "_theme_combo", "_font_combo", "_font_size",
+        "_wp_enable", "_wp_combo", "_wp_dim", "_wp_label",
+    ))
+
     def __init__(self, host, config=None, parent=None, mode: str = "dark"):
-        super().__init__(parent, "Options", mode)
+        self._themes_built = False
+        super().__init__(parent, "Options", mode, bounds_name="dialog_options")
         self.host = host
         self.config = config
         if self.config is not None:
@@ -77,28 +83,63 @@ class OptionsDialog(StyledDialog):
         self._aa_key_value = None
         self._aa_key_requested = None
         self._aa_key_request_id = 0
+        if parent is not None:
+            parent._active_options = self
         self.finished.connect(self._mark_closed)
         self.resize(740, 600)
-        tabs = QTabWidget()
+        self._tabs = tabs = QTabWidget()
         tabs.addTab(self._scroll(self._plugins_tab()), "Plugins")
-        tabs.addTab(self._scroll(self._themes_tab()), "Themes")
+        self._themes_host = QWidget()
+        themes_layout = QVBoxLayout(self._themes_host)
+        themes_layout.setContentsMargins(0, 0, 0, 0)
+        self._themes_tab_index = tabs.addTab(self._scroll(self._themes_host), "Themes")
         tabs.addTab(self._scroll(self._general_tab()), "General")
         tabs.addTab(self._scroll(self._tray_tab()), "Tray")
         tabs.addTab(self._scroll(self._data_tab()), "Cache && Data")   # && -> literal "&" (not a mnemonic)
+        tabs.currentChanged.connect(self._on_tab_changed)
         self.body.addWidget(tabs)
         self._wheel_guard = _WheelGuard(self)
-        for kind in (QComboBox, QAbstractSpinBox, QSlider):
-            for box in self.findChildren(kind):
-                box.setFocusPolicy(Qt.StrongFocus)           # a wheel turn passing over a box only scrolls the page
-                box.installEventFilter(self._wheel_guard)
+        self._install_wheel_guard(self)
         close = QPushButton("Close")
         close.clicked.connect(self.accept)
         self.add_buttons(close)
+
+    def __getattr__(self, name: str):
+        if name in self._THEMES_WIDGET_ATTRS and self.__dict__.get("_themes_built") is False:
+            self._ensure_themes_tab()
+            return self.__dict__[name]
+        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
+
+    def _install_wheel_guard(self, root: QWidget) -> None:
+        for kind in (QComboBox, QAbstractSpinBox, QSlider):
+            for box in root.findChildren(kind):
+                box.setFocusPolicy(Qt.StrongFocus)           # a wheel turn passing over a box only scrolls the page
+                box.installEventFilter(self._wheel_guard)
+
+    def _on_tab_changed(self, index: int) -> None:
+        if index == self._themes_tab_index:
+            self._ensure_themes_tab()
+
+    def _ensure_themes_tab(self) -> None:
+        if self._themes_built:
+            return
+        self._themes_built = True
+        page = self._themes_tab()
+        self._themes_host.layout().addWidget(page)
+        self._install_wheel_guard(page)
+
+    def _muted(self, label: QLabel) -> QLabel:
+        label.setProperty("stRole", "muted")
+        label.setStyleSheet(f"color: {self.muted};")
+        return label
 
     def _mark_closed(self, *_args) -> None:
         if self._closed:
             return
         self._closed = True
+        parent = self.parent()
+        if parent is not None and getattr(parent, "_active_options", None) is self:
+            parent._active_options = None
         self._operation_generation += 1
         if self._data_cancel is not None:
             self._data_cancel.set()
@@ -111,13 +152,11 @@ class OptionsDialog(StyledDialog):
             self.deleteLater()
 
     def apply_theme(self, mode: str) -> None:
-        old_muted = self.muted
         super().apply_theme(mode)
         self.muted = theme.muted_text(mode)
         for widget in self.findChildren(QWidget):
-            sheet = widget.styleSheet()
-            if old_muted in sheet:
-                widget.setStyleSheet(sheet.replace(old_muted, self.muted))
+            if widget.property("stRole") == "muted":
+                widget.setStyleSheet(f"color: {self.muted};")
 
     def _completion_finished(self) -> None:
         self._pending_completions -= 1
@@ -158,38 +197,35 @@ class OptionsDialog(StyledDialog):
         w = QWidget()
         v = QVBoxLayout(w)
         v.addWidget(QLabel("<b>Notifications</b>"))
-        notify = QCheckBox("Show desktop notifications (now playing)")
+        notify = self._notify_cb = QCheckBox("Show desktop notifications (now playing)")
         notify.setChecked(bool(self.config.get("notifications", True)) if self.config else True)
         notify.toggled.connect(self._toggle_notifications)
         v.addWidget(notify)
-        nhint = QLabel("A desktop pop-up when you switch stations and when the track changes. "
-                       "Uses the system tray, so it needs an OS notification service.")
-        nhint.setStyleSheet(f"color: {self.muted};")
+        nhint = self._muted(QLabel("A desktop pop-up when you switch stations and when the track changes. "
+                                   "Uses the system tray, so it needs an OS notification service."))
         nhint.setWordWrap(True)
         v.addWidget(nhint)
 
         v.addSpacing(8)
         v.addWidget(QLabel("<b>Favorites</b>"))
-        songs = QCheckBox("F5 in Favorites also gets each station's playing song")
+        songs = self._favorites_song_cb = QCheckBox("F5 in Favorites also gets each station's playing song")
         songs.setChecked(bool(self.config.get("reload_favorites_song", True)) if self.config else True)
         songs.toggled.connect(self._toggle_favorites_song)
         v.addWidget(songs)
-        shint = QLabel("Reload in Favorites or History asks each listed station's stream (the first 100, four at a "
-                       "time) which song it is announcing now and shows it in the Playing column. "
-                       "Only streams that announce song titles can answer.")
-        shint.setStyleSheet(f"color: {self.muted};")
+        shint = self._muted(QLabel("Reload in Favorites or History asks each listed station's stream (the first 100, four at a "
+                                   "time) which song it is announcing now and shows it in the Playing column. "
+                                   "Only streams that announce song titles can answer."))
         shint.setWordWrap(True)
         v.addWidget(shint)
 
         v.addSpacing(8)
         v.addWidget(QLabel("<b>Discord</b>"))
-        disc = QCheckBox("Discord rich presence (show what you're listening to on your profile)")
+        disc = self._discord_cb = QCheckBox("Discord rich presence (show what you're listening to on your profile)")
         disc.setChecked(bool(self.config.get("discord_rpc", False)) if self.config else False)
         disc.toggled.connect(self._toggle_discord)
         v.addWidget(disc)
-        dhint = QLabel("Shows your now-playing station &amp; track on your Discord profile. "
-                       "The Discord desktop app just needs to be running.")
-        dhint.setStyleSheet(f"color: {self.muted};")
+        dhint = self._muted(QLabel("Shows your now-playing station &amp; track on your Discord profile. "
+                                   "The Discord desktop app just needs to be running."))
         dhint.setWordWrap(True)
         v.addWidget(dhint)
 
@@ -208,12 +244,11 @@ class OptionsDialog(StyledDialog):
         krow.addWidget(aakey, 1)
         krow.addWidget(reveal)
         v.addLayout(krow)
-        ahint = QLabel("<b>AudioAddict is subscriber-only.</b> Its old free 64k stream cluster was "
-                       "discontinued, so these networks browse without a key but will not play. Paste your "
-                       "subscriber listen key to play DI.FM / RadioTunes / JazzRadio / RockRadio / "
-                       "ClassicalRadio / ZenRadio; right-click the channel for 320 kbps MP3, 128 kbps AAC, "
-                       "or 64 kbps AAC. Get the key at di.fm -> your account -> <b>Listen Keys</b>.")
-        ahint.setStyleSheet(f"color: {self.muted};")
+        ahint = self._muted(QLabel("<b>AudioAddict is subscriber-only.</b> Its old free 64k stream cluster was "
+                                   "discontinued, so these networks browse without a key but will not play. Paste your "
+                                   "subscriber listen key to play DI.FM / RadioTunes / JazzRadio / RockRadio / "
+                                   "ClassicalRadio / ZenRadio; right-click the channel for 320 kbps MP3, 128 kbps AAC, "
+                                   "or 64 kbps AAC. Get the key at di.fm -> your account -> <b>Listen Keys</b>."))
         ahint.setWordWrap(True)
         v.addWidget(ahint)
         secret_hint = self._secret_hint = QLabel(self.config.secrets.status if self.config else "")
@@ -330,10 +365,9 @@ class OptionsDialog(StyledDialog):
         path = str(self.config.dir) if self.config else "(no config)"
 
         v.addWidget(QLabel("<b>Your data folder</b>"))
-        pl = QLabel(path)
+        pl = self._muted(QLabel(path))
         pl.setTextFormat(Qt.PlainText)
         pl.setWordWrap(True)
-        pl.setStyleSheet(f"color:{self.muted};")
         v.addWidget(pl)
         openb = QPushButton("Open folder")
         openb.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(path)))
@@ -341,8 +375,7 @@ class OptionsDialog(StyledDialog):
 
         v.addSpacing(10)
         v.addWidget(QLabel("<b>Disk usage</b>"))
-        self._usage_lbl = QLabel()
-        self._usage_lbl.setStyleSheet(f"color:{self.muted};")
+        self._usage_lbl = self._muted(QLabel())
         self._usage_lbl.setText("Calculating disk usage…")
         v.addWidget(self._usage_lbl)
         self._refresh_usage()
@@ -357,11 +390,11 @@ class OptionsDialog(StyledDialog):
         self._preroll.setToolTip("Seconds of a station to collect before the sound starts")
         self._preroll.valueChanged.connect(self._on_preroll)
         hbuf = QHBoxLayout(); hbuf.addWidget(self._preroll); hbuf.addStretch(1); v.addLayout(hbuf)
-        bh = QLabel("Optional cushion against skipping: with <b>0</b> a station starts at once; with a number the "
-                    "sound starts after that many seconds of the station are collected (a station then takes that "
-                    "much longer to start). After a dropout the player always collects about 3 seconds before it "
-                    "resumes. Applies to the next station you play.")
-        bh.setWordWrap(True); bh.setStyleSheet(f"color:{self.muted};")
+        bh = self._muted(QLabel("Optional cushion against skipping: with <b>0</b> a station starts at once; with a number the "
+                                "sound starts after that many seconds of the station are collected (a station then takes that "
+                                "much longer to start). After a dropout the player always collects about 3 seconds before it "
+                                "resumes. Applies to the next station you play."))
+        bh.setWordWrap(True)
         v.addWidget(bh)
 
         v.addSpacing(10)
@@ -370,6 +403,7 @@ class OptionsDialog(StyledDialog):
         cur = self.config.icon_mode() if self.config else "small"
         self._icon_mode_group = QButtonGroup(w)
         self._icon_mode_group.setExclusive(True)
+        self._icon_mode_buttons: dict[str, QPushButton] = {}
         hmode = QHBoxLayout()
         for key, label in (("off", "Off"), ("full", "On"), ("small", "Downscaled")):
             b = QPushButton(label)
@@ -377,15 +411,16 @@ class OptionsDialog(StyledDialog):
             b.setChecked(key == cur)
             b.clicked.connect(lambda _=False, k=key: self._set_icon_mode(k))
             self._icon_mode_group.addButton(b)
+            self._icon_mode_buttons[key] = b
             hmode.addWidget(b)
         hmode.addStretch(1)
         v.addLayout(hmode)
-        ih = QLabel("<b>Off</b> — use each service's own logo (no station-icon fetching). "
-                    "<b>On</b> — cache a larger PNG icon (up to 1024 pixels). "
-                    "<b>Downscaled</b> — cache a 64-pixel thumbnail (keeps the art at a fraction of the "
-                    "disk; a little one-time CPU per icon). Applies to newly-fetched icons — use "
-                    "<i>Clear icon cache</i> below to re-fetch existing ones at the new size.")
-        ih.setWordWrap(True); ih.setStyleSheet(f"color:{self.muted};")
+        ih = self._muted(QLabel("<b>Off</b> — use each service's own logo (no station-icon fetching). "
+                                "<b>On</b> — cache a larger PNG icon (up to 1024 pixels). "
+                                "<b>Downscaled</b> — cache a 64-pixel thumbnail (keeps the art at a fraction of the "
+                                "disk; a little one-time CPU per icon). Applies to newly-fetched icons — use "
+                                "<i>Clear icon cache</i> below to re-fetch existing ones at the new size."))
+        ih.setWordWrap(True)
         v.addWidget(ih)
 
         v.addSpacing(10)
@@ -396,15 +431,15 @@ class OptionsDialog(StyledDialog):
         self._threads.setValue(int(self.config.get("io_threads", 4)) if self.config else 4)
         self._threads.setFixedWidth(180)
         self._threads_lbl = QLabel(str(self._threads.value()))
-        self._threads.valueChanged.connect(self._set_io_threads)
+        self._threads.valueChanged.connect(self._on_io_threads_changed)
+        self._threads.sliderReleased.connect(self._commit_io_threads)
         trow.addWidget(self._threads)
         trow.addWidget(self._threads_lbl)
         trow.addStretch(1)
         v.addLayout(trow)
-        th = QLabel("How many station icons download at once (4–20). Higher fills icons in faster but "
-                    "uses more network at once; lower is gentler on slow links. Default 4.")
+        th = self._muted(QLabel("How many station icons download at once (4–20). Higher fills icons in faster but "
+                                "uses more network at once; lower is gentler on slow links. Default 4."))
         th.setWordWrap(True)
-        th.setStyleSheet(f"color:{self.muted};")
         v.addWidget(th)
 
         v.addSpacing(10)
@@ -416,8 +451,8 @@ class OptionsDialog(StyledDialog):
         self._clear_icons_button.clicked.connect(self._clear_icons_clicked)
         h1.addWidget(self._clear_cache_button); h1.addWidget(self._clear_icons_button); h1.addStretch(1)
         v.addLayout(h1)
-        mh = QLabel("Cached station lists make relaunch instant; clearing just re-fetches them.")
-        mh.setWordWrap(True); mh.setStyleSheet(f"color:{self.muted};")
+        mh = self._muted(QLabel("Cached station lists make relaunch instant; clearing just re-fetches them."))
+        mh.setWordWrap(True)
         v.addWidget(mh)
 
         v.addSpacing(10)
@@ -429,13 +464,12 @@ class OptionsDialog(StyledDialog):
         self._import_data_button.clicked.connect(self._import_data_clicked)
         h2.addWidget(self._export_data_button); h2.addWidget(self._import_data_button); h2.addStretch(1)
         v.addLayout(h2)
-        bh = QLabel("Export saves your settings, favorites, history and local stations to one JSON "
-                    "file (listen keys excluded). Import merges a backup back in — nothing is overwritten.")
-        bh.setWordWrap(True); bh.setStyleSheet(f"color:{self.muted};")
+        bh = self._muted(QLabel("Export saves your settings, favorites, history and local stations to one JSON "
+                                "file (listen keys excluded). Import merges a backup back in — nothing is overwritten."))
+        bh.setWordWrap(True)
         v.addWidget(bh)
-        self._data_msg = QLabel("")
+        self._data_msg = self._muted(QLabel(""))
         self._data_msg.setWordWrap(True)
-        self._data_msg.setStyleSheet(f"color:{self.muted};")
         v.addWidget(self._data_msg)
 
         v.addStretch(1)
@@ -530,13 +564,24 @@ class OptionsDialog(StyledDialog):
             self.config.save_settings()
         self.settings_changed.emit()     # window re-reads icon_mode; off<->on flips icons live
 
+    def _on_io_threads_changed(self, n: int) -> None:
+        val = int(n)
+        self._threads_lbl.setText(str(val))
+        if not self._threads.isSliderDown():
+            self._set_io_threads(val)
+
+    def _commit_io_threads(self) -> None:
+        self._set_io_threads(self._threads.value())
+
     def _set_io_threads(self, n: int) -> None:
-        self._threads_lbl.setText(str(int(n)))
+        val = int(n)
+        if getattr(self, "_threads_lbl", None) is not None:
+            self._threads_lbl.setText(str(val))
         if self.config is not None:
-            self.config.set("io_threads", int(n))
+            self.config.set("io_threads", val)
             self.config.save_settings()
         from .worker import set_io_threads
-        set_io_threads(int(n))           # resize the IO pool live
+        set_io_threads(val)              # resize the IO pool live
 
     def _export_data_clicked(self) -> None:
         import json
@@ -549,6 +594,8 @@ class OptionsDialog(StyledDialog):
                                               "streamtuner-ng-backup.json", "JSON (*.json)")
         if not path:
             return
+        if not path.lower().endswith(".json"):
+            path += ".json"
         destination = Path(path)
         generation = self._begin_data_operation("Exporting backup…")
         cancelled = self._data_cancel
@@ -559,10 +606,15 @@ class OptionsDialog(StyledDialog):
             payload = self.config.export_bundle()
             if cancelled.is_set():
                 raise CancelledError()
-            fd, temporary = tempfile.mkstemp(prefix=destination.name + ".", suffix=".tmp",
-                                             dir=str(destination.parent))
+            if destination.is_symlink():
+                raise OSError("Refusing to overwrite a symbolic link")
+            fd = None
+            temporary = None
             try:
+                fd, temporary = tempfile.mkstemp(prefix=destination.name + ".", suffix=".tmp",
+                                                 dir=str(destination.parent))
                 with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                    fd = None
                     encoder = json.JSONEncoder(indent=2, ensure_ascii=False)
                     for chunk in encoder.iterencode(payload):
                         if cancelled.is_set():
@@ -572,10 +624,21 @@ class OptionsDialog(StyledDialog):
                     os.fsync(stream.fileno())
                 if cancelled.is_set():
                     raise CancelledError()
+                if destination.is_symlink():
+                    raise OSError("Refusing to overwrite a symbolic link")
                 os.replace(temporary, destination)
+                temporary = None
             finally:
-                if os.path.exists(temporary):
-                    os.unlink(temporary)
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                if temporary is not None:
+                    try:
+                        os.unlink(temporary)
+                    except OSError:
+                        pass
             return str(destination)
 
         run_io(export, lambda result, g=generation: self._export_finished(g, result), cancelled=cancelled)
@@ -700,16 +763,86 @@ class OptionsDialog(StyledDialog):
         except Exception as exc:  # noqa: BLE001 — report storage/limit failures in the dialog
             self._finish_data_operation(generation, "Import failed: " + self.config.redact(exc))
             return
+        self._sync_widgets_from_config()
+        from .worker import set_io_threads
+        set_io_threads(int(self.config.get("io_threads", 4)))
         self.theme_changed.emit(self.config.get("theme", "dark"))
         self.visualization_changed.emit(self.config.get("visualization", "off"))
         self.volume_changed.emit(self.config.get("volume", 70))
         self.album_art_changed.emit(bool(self.config.get("show_album_art", True)))
+        self.wallpaper_changed.emit()
         self.settings_changed.emit()    # apply remaining general settings
         self.data_imported.emit()       # window drops cache + reloads so favourites/local show
         self._refresh_usage()
         self._data_msg.setText("Import merged; saving settings, Favorites and Local…")
         run_io(lambda: self.config.flush_writes(timeout=5),
                lambda result, g=generation, f=nf, l=nl: self._import_saved(g, f, l, result))
+
+    def _sync_widgets_from_config(self) -> None:
+        """Resync open Options controls with ``self.config`` after a backup import."""
+        if self.config is None:
+            return
+        for widget, key, default in (
+            (getattr(self, "_notify_cb", None), "notifications", True),
+            (getattr(self, "_favorites_song_cb", None), "reload_favorites_song", True),
+            (getattr(self, "_discord_cb", None), "discord_rpc", False),
+            (getattr(self, "_tray_enabled_cb", None), "tray_enabled", True),
+            (getattr(self, "_tray_close_cb", None), "tray_close", False),
+        ):
+            if widget is not None:
+                widget.blockSignals(True)
+                widget.setChecked(bool(self.config.get(key, default)))
+                widget.blockSignals(False)
+
+        if getattr(self, "_preroll", None) is not None:
+            self._preroll.blockSignals(True)
+            self._preroll.setValue(int(self.config.get("stream_preroll_secs", 0) or 0))
+            self._preroll.blockSignals(False)
+
+        icon_buttons = getattr(self, "_icon_mode_buttons", None)
+        if icon_buttons:
+            cur_mode = self.config.icon_mode()
+            for btn in icon_buttons.values():
+                btn.blockSignals(True)
+            if cur_mode in icon_buttons:
+                icon_buttons[cur_mode].setChecked(True)
+            for btn in icon_buttons.values():
+                btn.blockSignals(False)
+
+        if getattr(self, "_threads", None) is not None:
+            threads = max(4, min(20, int(self.config.get("io_threads", 4))))
+            self._threads.blockSignals(True)
+            self._threads.setValue(threads)
+            self._threads.blockSignals(False)
+            self._threads_lbl.setText(str(threads))
+
+        if getattr(self, "_tray_icon_combo", None) is not None:
+            from .tray import DEFAULT_TRAY_ICON
+            cur_icon = self.config.get("tray_icon", DEFAULT_TRAY_ICON)
+            self._tray_icon_combo.blockSignals(True)
+            self._tray_icon_combo.setCurrentIndex(max(0, self._tray_icon_combo.findData(cur_icon)))
+            self._tray_icon_combo.blockSignals(False)
+
+        if self._themes_built:
+            self._fill_theme_combo()
+            from PySide6.QtGui import QFont
+            from PySide6.QtWidgets import QApplication
+            fam, px = theme.app_font(self.config)
+            self._font_combo.blockSignals(True)
+            self._font_combo.setCurrentFont(QFont(fam) if fam else QApplication.font())
+            self._font_combo.blockSignals(False)
+            self._font_size.blockSignals(True)
+            self._font_size.setValue(px)
+            self._font_size.blockSignals(False)
+            self._wp_enable.blockSignals(True)
+            self._wp_enable.setChecked(bool(self.config.get("wallpaper_enabled", True)))
+            self._wp_enable.blockSignals(False)
+            self._sync_wp_combo()
+            dim = max(0, min(90, int(self.config.get("wallpaper_dim", 35))))
+            self._wp_dim.blockSignals(True)
+            self._wp_dim.setValue(dim)
+            self._wp_dim.blockSignals(False)
+            self._refresh_wp_label()
 
     def _import_saved(self, generation: int, favourites: int, stations: int, result) -> None:
         if self._closed or generation != self._operation_generation:
@@ -778,8 +911,7 @@ class OptionsDialog(StyledDialog):
                 cb.setChecked(self.host.is_enabled(cid))
                 cb.toggled.connect(lambda on, c=cid: self._toggle(c, on))
             cb.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
-            desc = QLabel(ch.description)
-            desc.setStyleSheet(f"color: {self.muted};")
+            desc = self._muted(QLabel(ch.description))
             desc.setWordWrap(True)
             desc.setMinimumWidth(0)
             desc.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
@@ -865,10 +997,9 @@ class OptionsDialog(StyledDialog):
             row.addWidget(b)
         row.addStretch(1)
         v.addWidget(roww)
-        hint = QLabel("Themes are small JSON files (ten colors). Export one, edit the colors in any "
-                      "text editor, then Import it back — or drop a .json into the themes folder. "
-                      "Built-in themes can’t be overwritten.")
-        hint.setStyleSheet(f"color: {self.muted};")
+        hint = self._muted(QLabel("Themes are small JSON files (ten colors). Export one, edit the colors in any "
+                                  "text editor, then Import it back — or drop a .json into the themes folder. "
+                                  "Built-in themes can’t be overwritten."))
         hint.setWordWrap(True)
         v.addWidget(hint)
 
@@ -892,9 +1023,8 @@ class OptionsDialog(StyledDialog):
         frow.addWidget(self._font_size)
         frow.addWidget(b_fdef)
         v.addLayout(frow)
-        fhint = QLabel("Sets the font for the menus and the whole app — pick any installed system font. "
-                       "<b>System default</b> clears it back to the OS font.")
-        fhint.setStyleSheet(f"color: {self.muted};")
+        fhint = self._muted(QLabel("Sets the font for the menus and the whole app — pick any installed system font. "
+                                   "<b>System default</b> clears it back to the OS font."))
         fhint.setWordWrap(True)
         v.addWidget(fhint)
 
@@ -920,13 +1050,13 @@ class OptionsDialog(StyledDialog):
         self._wp_dim.setRange(0, 90)
         self._wp_dim.setFixedWidth(110)
         self._wp_dim.setValue(int(self.config.get("wallpaper_dim", 35)) if self.config else 35)
-        self._wp_dim.valueChanged.connect(self._set_wallpaper_dim)
+        self._wp_dim.valueChanged.connect(self._on_wallpaper_dim_changed)
+        self._wp_dim.sliderReleased.connect(self._commit_wallpaper_dim)
         wprow.addWidget(self._wp_dim)
         wprow.addStretch(1)
         v.addLayout(wprow)
-        self._wp_label = QLabel()
+        self._wp_label = self._muted(QLabel())
         self._wp_label.setTextFormat(Qt.PlainText)
-        self._wp_label.setStyleSheet(f"color: {self.muted};")
         self._wp_label.setWordWrap(True)
         self._refresh_wp_label()
         v.addWidget(self._wp_label)
@@ -966,6 +1096,8 @@ class OptionsDialog(StyledDialog):
 
     def _wp_combo_changed(self, i: int) -> None:
         spec = self._wp_combo.itemData(i)
+        if spec is None:
+            return
         if spec == "__custom__":
             from PySide6.QtWidgets import QFileDialog
             path, _ = QFileDialog.getOpenFileName(self, "Choose wallpaper image", "",
@@ -976,26 +1108,36 @@ class OptionsDialog(StyledDialog):
             spec = path
         if self.config is not None:
             self.config.set("wallpaper_image", spec)
-            if spec:
-                self.config.set("wallpaper_enabled", True)
+            self.config.set("wallpaper_enabled", True)
             self.config.save_settings()
-        if spec and hasattr(self, "_wp_enable"):
+        if self._themes_built:
             self._wp_enable.blockSignals(True)
             self._wp_enable.setChecked(True)
             self._wp_enable.blockSignals(False)
-        self._refresh_wp_label()
+            self._refresh_wp_label()
         self.wallpaper_changed.emit()
 
-    def _set_wallpaper_dim(self, v: int) -> None:
-        if self.config is not None:
-            self.config.set("wallpaper_dim", int(v))
-            self.config.save_settings()
-        self.wallpaper_dim_changed.emit(int(v))
+    def _on_wallpaper_dim_changed(self, v: int) -> None:
+        val = int(v)
+        if self._wp_dim.isSliderDown():
+            self.wallpaper_dim_changed.emit(val)
+        else:
+            self._set_wallpaper_dim(val)
 
-    def _fill_theme_combo(self) -> None:
+    def _commit_wallpaper_dim(self) -> None:
+        self._set_wallpaper_dim(self._wp_dim.value())
+
+    def _set_wallpaper_dim(self, v: int) -> None:
+        val = int(v)
+        if self.config is not None:
+            self.config.set("wallpaper_dim", val)
+            self.config.save_settings()
+        self.wallpaper_dim_changed.emit(val)
+
+    def _fill_theme_combo(self, selected: str | None = None) -> None:
         self._theme_combo.blockSignals(True)
         self._theme_combo.clear()
-        cur = self.config.get("theme", "dark") if self.config else "dark"
+        cur = selected if selected is not None else (self.config.get("theme", "dark") if self.config else "dark")
         cur_idx = 0
         for i, (mode, label) in enumerate(theme.THEME_LABELS.items()):
             custom = mode not in theme.BUILTIN_THEMES
@@ -1060,35 +1202,24 @@ class OptionsDialog(StyledDialog):
             info(self, self.mode, "Export failed", str(e))
 
     def _import_theme(self) -> None:
-        import json
-        from pathlib import Path
         from PySide6.QtWidgets import QFileDialog
+        if self.config is None:
+            return
         path, _ = QFileDialog.getOpenFileName(self, "Import theme", "",
                                               "Theme JSON (*.json);;All files (*)")
         if not path:
             return
         try:
-            if Path(path).stat().st_size > 65536:
-                raise ValueError("Theme exceeds the size limit")
-            raw = json.loads(Path(path).read_text(encoding="utf-8"))
-            tid = Path(path).stem or "custom"
-            if tid in theme.BUILTIN_THEMES:            # never shadow a built-in theme
-                tid += "-custom"
-            theme.register_theme(tid, raw)             # validates -> raises ValueError on bad data
-        except Exception as e:  # noqa: BLE001
-            info(self, self.mode, "Import failed", f"That isn’t a valid theme file:\n\n{e}")
+            tid, _normalized = theme.import_theme_file(path, self.config)
+        except (OSError, ValueError) as e:
+            detail = self.config.redact(e)
+            prefix = "Could not save the imported theme:" if isinstance(e, OSError) else "That isn’t a valid theme file:"
+            info(self, self.mode, "Import failed", f"{prefix}\n\n{detail}")
             return
-        try:                                           # persist a normalized copy into the themes folder
-            dest = theme.user_theme_dir(self.config) / f"{tid}.json"
-            if dest.is_symlink():
-                raise OSError("Refusing to overwrite a symlinked theme")
-            with open(dest, "w", encoding="utf-8") as f:
-                json.dump(theme.theme_export_dict(tid), f, indent=2)
-        except OSError:
-            pass
         self.themes_reloaded.emit()                    # refresh the View → Theme menu
         self.theme_changed.emit(tid)                   # apply the freshly-imported theme
-        self._fill_theme_combo()                       # now reflects it as the current selection
+        if self._themes_built:
+            self._fill_theme_combo(selected=tid)       # now reflects it as the current selection
 
     def _open_themes_folder(self) -> None:
         from PySide6.QtCore import QUrl
@@ -1097,17 +1228,15 @@ class OptionsDialog(StyledDialog):
 
     # ---- Tray tab ----
     def _tray_tab(self) -> QWidget:
-        from PySide6.QtWidgets import QComboBox
-
         from .tray import DEFAULT_TRAY_ICON, TRAY_ICONS
         w = QWidget()
         v = QVBoxLayout(w)
         v.addWidget(QLabel("<b>System tray</b>"))
-        en = QCheckBox("Show a tray icon")
+        en = self._tray_enabled_cb = QCheckBox("Show a tray icon")
         en.setChecked(bool(self.config.get("tray_enabled", True)) if self.config else True)
         en.toggled.connect(lambda on: self._tray_set("tray_enabled", on))
         v.addWidget(en)
-        clo = QCheckBox("Close to tray  (✕ keeps it playing in the tray — Quit from the tray menu)")
+        clo = self._tray_close_cb = QCheckBox("Close to tray  (✕ keeps it playing in the tray — Quit from the tray menu)")
         clo.setChecked(bool(self.config.get("tray_close", False)) if self.config else False)
         clo.toggled.connect(lambda on: self._tray_set("tray_close", on))
         v.addWidget(clo)
@@ -1115,7 +1244,7 @@ class OptionsDialog(StyledDialog):
         h = QHBoxLayout(roww)
         h.setContentsMargins(0, 0, 0, 0)
         h.addWidget(QLabel("Tray icon:"))
-        combo = QComboBox()
+        combo = self._tray_icon_combo = QComboBox()
         for key, (emoji, label) in TRAY_ICONS.items():
             combo.addItem(f"{emoji}   {label}", key)
         cur = self.config.get("tray_icon", DEFAULT_TRAY_ICON) if self.config else DEFAULT_TRAY_ICON
@@ -1124,8 +1253,7 @@ class OptionsDialog(StyledDialog):
         h.addWidget(combo)
         h.addStretch(1)
         v.addWidget(roww)
-        hint = QLabel("A music note is the default — a logo doesn't read at tray size.")
-        hint.setStyleSheet(f"color: {self.muted};")
+        hint = self._muted(QLabel("A music note is the default — a logo doesn't read at tray size."))
         hint.setWordWrap(True)
         v.addWidget(hint)
         v.addStretch(1)
