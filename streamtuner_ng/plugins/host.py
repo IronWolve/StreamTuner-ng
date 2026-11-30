@@ -184,11 +184,18 @@ class _PluginWorkers:
                     job.box["deadline"] = True
                     continue
                 try:
-                    from ..net.http import request_context, session_scope, thread_priority
-                    cancellation = (job.cancel_event, job.external_cancel_event)
-                    with request_context(job.deadline, cancellation, job.background), thread_priority(job.background), \
-                            session_scope((job.host._session_scope, job.cid)):
+                    ch = job.host.channels.get(job.cid)
+                    ch_mod = type(ch).__module__ if ch is not None else ""
+                    if (not job.background
+                            and ch_mod in ("streamtuner_ng.plugins.channels.bookmarks",
+                                           "streamtuner_ng.plugins.channels.local")):
                         job.box["data"] = job.fn(*job.args)
+                    else:
+                        from ..net.http import request_context, session_scope, thread_priority
+                        cancellation = (job.cancel_event, job.external_cancel_event)
+                        with request_context(job.deadline, cancellation, job.background), thread_priority(job.background), \
+                                session_scope((job.host._session_scope, job.cid)):
+                            job.box["data"] = job.fn(*job.args)
                 except BaseException as exc:  # the airlock contains arbitrary plugin failures
                     job.box["exc"] = exc
                 if job.external_cancel_event and job.external_cancel_event.is_set():

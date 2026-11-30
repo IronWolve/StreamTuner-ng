@@ -102,10 +102,16 @@ def clean_icy_title(title: str | bytes) -> str:
     return cleaned or title
 
 
+class _InitAborted(Exception):
+    """Internal signal used when shutdown arrives while deferred init is in flight."""
+
+
 class Player:
-    def __init__(self, on_nowplaying: Callable[[str], None] | None = None, *, audio_driver: str | None = None):
+    def __init__(self, on_nowplaying: Callable[[str], None] | None = None, *, audio_driver: str | None = None,
+                 defer_init: bool = False):
         self.available = False
         self.error = ""
+        self._audio_driver = audio_driver
         self._mpv = None
         self._mpv_mod = None
         self._dll_handles = []
@@ -127,146 +133,209 @@ class Player:
         self._event_lock = threading.Lock()
         self._filters: dict[str, str] = {}   # name -> ffmpeg af spec; normalize + EQ share this chain
         self.on_nowplaying = on_nowplaying
-        try:
-            import sys
+        self._init_lock = threading.Lock()
+        self._init_done = threading.Event()
+        self._shutdown_requested = False
+        if not defer_init:
+            self.initialize()
 
-            # Windows: make sure python-mpv can locate libmpv-2.dll — whether it's bundled in the
-            # PyInstaller one-file exe (sys._MEIPASS) or just sitting next to the .exe.
-            if sys.platform.startswith("win"):
-                import os
-                path_entries = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
-                seen_paths = {os.path.normcase(p) for p in path_entries}
-                for d in filter(None, (getattr(sys, "_MEIPASS", None),
-                                       os.path.dirname(sys.executable))):
+    @property
+    def initializing(self) -> bool:
+        """True while deferred engine initialization has not completed yet."""
+        done = getattr(self, "_init_done", None)
+        if done is None:
+            return False
+        return not done.is_set() and not getattr(self, "_shutdown_requested", False)
+
+    def _close_dll_handles(self) -> None:
+        for handle in self._dll_handles:
+            try:
+                handle.close()
+            except Exception:  # noqa: BLE001
+                pass
+        self._dll_handles.clear()
+
+    def initialize(self) -> bool:
+        """Load libmpv and create the underlying mpv handle (thread-safe, idempotent)."""
+        if self._init_done.is_set():
+            return self.available
+        with self._init_lock:
+            if self._init_done.is_set():
+                return self.available
+            if self._shutdown_requested:
+                self._init_done.set()
+                return False
+            mpv_obj = None
+            try:
+                import sys
+
+                # Windows: make sure python-mpv can locate libmpv-2.dll — whether it's bundled in the
+                # PyInstaller one-file exe (sys._MEIPASS) or just sitting next to the .exe.
+                if sys.platform.startswith("win"):
+                    import os
+                    path_entries = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
+                    seen_paths = {os.path.normcase(p) for p in path_entries}
+                    for d in filter(None, (getattr(sys, "_MEIPASS", None),
+                                           os.path.dirname(sys.executable))):
+                        try:
+                            self._dll_handles.append(os.add_dll_directory(d))
+                        except (OSError, AttributeError):
+                            pass
+                        norm_d = os.path.normcase(d)
+                        if norm_d not in seen_paths:
+                            path_entries.insert(0, d)
+                            seen_paths.add(norm_d)
+                    os.environ["PATH"] = os.pathsep.join(path_entries)
+
+                if sys.platform == "darwin" and getattr(sys, "frozen", False):
+                    import os
+                    # ctypes' macOS finder consults this at lookup time. Resolve from
+                    # the running bundle, never from Homebrew or the shell cwd.
+                    os.environ["DYLD_LIBRARY_PATH"] = sys._MEIPASS
+
+                import mpv  # python-mpv -> libmpv via ctypes
+                if self._shutdown_requested:
+                    raise _InitAborted()
+                if not sys.platform.startswith("win"):
+                    import locale
                     try:
-                        self._dll_handles.append(os.add_dll_directory(d))
-                    except (OSError, AttributeError):
+                        locale.setlocale(locale.LC_NUMERIC, "C")
+                    except locale.Error:
                         pass
-                    norm_d = os.path.normcase(d)
-                    if norm_d not in seen_paths:
-                        path_entries.insert(0, d)
-                        seen_paths.add(norm_d)
-                os.environ["PATH"] = os.pathsep.join(path_entries)
+                opts = dict(video=False, idle=True, cache=True,
+                            config=False, load_unsafe_playlists=False,
+                            tls_verify=True,
+                            demuxer_max_bytes="16MiB",
+                            network_timeout=15)        # dead/stalled streams fail fast — no infinite hang
+                if sys.platform.startswith("linux"):
+                    import certifi
+                    opts["tls_ca_file"] = certifi.where()
+                    # prefer PulseAudio on Linux/WSLg: works via pipewire-pulse and dodges the noisy
+                    # libpipewire "can't load client.conf" init; falls back to pipewire/alsa if absent.
+                    opts["ao"] = "pulse,pipewire,alsa"
+                if self._audio_driver is not None:
+                    opts["ao"] = self._audio_driver
+                # Probe optional script controls and dropout-cushion options on a single
+                # uninitialized handle so builds lacking any option degrade cleanly.
+                probe = mpv._mpv_create()
+                if probe:
+                    try:
+                        for option in ("load-scripts", "ytdl"):
+                            try:
+                                mpv._mpv_set_option_string(probe, option.encode(), b"no")
+                            except AttributeError as exc:
+                                if len(exc.args) < 2 or exc.args[1] != -5:  # MPV_ERROR_OPTION_NOT_FOUND
+                                    raise
+                            else:
+                                opts[option.replace("-", "_")] = False
+                        for option, value in (("cache-pause-wait", "3"), ("demuxer-readahead-secs", "10"),
+                                              ("cache-secs", "10"), ("audio-buffer", "0.5")):
+                            try:
+                                mpv._mpv_set_option_string(probe, option.encode(), value.encode())
+                            except AttributeError as exc:
+                                if len(exc.args) < 2 or exc.args[1] not in (-5, -6, -7):   # not found / bad format / bad value
+                                    raise
+                            else:
+                                opts[option.replace("-", "_")] = float(value) if "." in value else int(value)
+                    finally:
+                        mpv._mpv_destroy(probe)
+                if self._shutdown_requested:
+                    raise _InitAborted()
+                mpv_obj = mpv.MPV(**opts)
 
-            if sys.platform == "darwin" and getattr(sys, "frozen", False):
-                import os
-                # ctypes' macOS finder consults this at lookup time. Resolve from
-                # the running bundle, never from Homebrew or the shell cwd.
-                os.environ["DYLD_LIBRARY_PATH"] = sys._MEIPASS
+                @mpv_obj.property_observer("metadata")
+                def _on_meta(_name, value):   # pragma: no cover (needs audio); runs on mpv's thread
+                    try:
+                        title = ""
+                        if isinstance(value, dict):
+                            title = _decode_meta(value.get("icy-title")) or _decode_meta(value.get("title"))
+                        title = clean_icy_title(title)
+                        cb = self.on_nowplaying
+                        if title and cb:
+                            cb(title)
+                    except Exception:  # noqa: BLE001 — never let a callback crash mpv's event thread
+                        pass
 
-            import mpv  # python-mpv -> libmpv via ctypes
-            if not sys.platform.startswith("win"):
-                import locale
-                try:
-                    locale.setlocale(locale.LC_NUMERIC, "C")
-                except locale.Error:
-                    pass
-            opts = dict(video=False, idle=True, cache=True,
-                        config=False, load_unsafe_playlists=False,
-                        tls_verify=True,
-                        demuxer_max_bytes="16MiB",
-                        network_timeout=15)        # dead/stalled streams fail fast — no infinite hang
-            if sys.platform.startswith("linux"):
-                import certifi
-                opts["tls_ca_file"] = certifi.where()
-                # prefer PulseAudio on Linux/WSLg: works via pipewire-pulse and dodges the noisy
-                # libpipewire "can't load client.conf" init; falls back to pipewire/alsa if absent.
-                opts["ao"] = "pulse,pipewire,alsa"
-            if audio_driver is not None:
-                opts["ao"] = audio_driver
-            # Probe optional script controls and dropout-cushion options on a single
-            # uninitialized handle so builds lacking any option degrade cleanly.
-            probe = mpv._mpv_create()
-            if probe:
-                try:
-                    for option in ("load-scripts", "ytdl"):
-                        try:
-                            mpv._mpv_set_option_string(probe, option.encode(), b"no")
-                        except AttributeError as exc:
-                            if len(exc.args) < 2 or exc.args[1] != -5:  # MPV_ERROR_OPTION_NOT_FOUND
-                                raise
-                        else:
-                            opts[option.replace("-", "_")] = False
-                    for option, value in (("cache-pause-wait", "3"), ("demuxer-readahead-secs", "10"),
-                                          ("cache-secs", "10"), ("audio-buffer", "0.5")):
-                        try:
-                            mpv._mpv_set_option_string(probe, option.encode(), value.encode())
-                        except AttributeError as exc:
-                            if len(exc.args) < 2 or exc.args[1] not in (-5, -6, -7):   # not found / bad format / bad value
-                                raise
-                        else:
-                            opts[option.replace("-", "_")] = float(value) if "." in value else int(value)
-                finally:
-                    mpv._mpv_destroy(probe)
-            self._mpv_mod = mpv
-            self._mpv = mpv.MPV(**opts)
-            self._mpv.volume = self._volume
-            self._mpv.mute = self._muted
-
-            @self._mpv.property_observer("metadata")
-            def _on_meta(_name, value):   # pragma: no cover (needs audio); runs on mpv's thread
-                try:
-                    title = ""
-                    if isinstance(value, dict):
-                        title = _decode_meta(value.get("icy-title")) or _decode_meta(value.get("title"))
-                    title = clean_icy_title(title)
-                    cb = self.on_nowplaying
-                    if title and cb:
-                        cb(title)
-                except Exception:  # noqa: BLE001 — never let a callback crash mpv's event thread
-                    pass
-
-            @self._mpv.event_callback("start-file")
-            def _on_start(event):
-                try:
-                    data = getattr(event, "data", None)
-                    entry_id = getattr(data, "playlist_entry_id", None)
-                    if entry_id is None:
-                        return
-                    with self._event_lock:
-                        if self._adopt_next:
-                            self._entry_ids.add(entry_id)
-                            self._adopt_next = False
-                except Exception:  # noqa: BLE001
-                    pass
-
-            @self._mpv.event_callback("end-file")
-            def _on_end(event):
-                try:
-                    data = getattr(event, "data", None)
-                    if data is None:
-                        return
-                    reason = getattr(data, "reason", None)
-                    entry_id = getattr(data, "playlist_entry_id", None)
-                    if reason == 5:  # MPV_END_FILE_REASON_REDIRECT (playlist expansion)
-                        insert_id = getattr(data, "playlist_insert_id", 0) or 0
-                        insert_num = getattr(data, "playlist_insert_num_entries", 0) or 0
+                @mpv_obj.event_callback("start-file")
+                def _on_start(event):
+                    try:
+                        data = getattr(event, "data", None)
+                        entry_id = getattr(data, "playlist_entry_id", None)
+                        if entry_id is None:
+                            return
                         with self._event_lock:
-                            if entry_id in self._entry_ids or self._adopt_next:
-                                if entry_id is not None:
-                                    self._entry_ids.add(entry_id)
+                            if self._adopt_next:
+                                self._entry_ids.add(entry_id)
                                 self._adopt_next = False
-                                if insert_id and insert_num > 0:
-                                    self._entry_ids.update(range(insert_id, insert_id + min(insert_num, 1024)))
-                        return
-                    if reason != 4:  # MPV_END_FILE_REASON_ERROR
-                        return
-                    message = mpv._mpv_error_string(data.error).decode('utf-8', errors='replace')
-                    with self._event_lock:
-                        if self._adopt_next and entry_id is not None:
-                            self._entry_ids.add(entry_id)
-                            self._adopt_next = False
-                        self._end_errors[entry_id] = message
-                        while len(self._end_errors) > 16:
-                            self._end_errors.pop(next(iter(self._end_errors)))
-                except Exception:  # noqa: BLE001
-                    pass
+                    except Exception:  # noqa: BLE001
+                        pass
 
-            self.available = True
-            # The window enables metering only while the visualization is visible.
-        except Exception as exc:  # noqa: BLE001 — any failure -> graceful degrade
-            self.error = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
-            self.shutdown()
+                @mpv_obj.event_callback("end-file")
+                def _on_end(event):
+                    try:
+                        data = getattr(event, "data", None)
+                        if data is None:
+                            return
+                        reason = getattr(data, "reason", None)
+                        entry_id = getattr(data, "playlist_entry_id", None)
+                        if reason == 5:  # MPV_END_FILE_REASON_REDIRECT (playlist expansion)
+                            insert_id = getattr(data, "playlist_insert_id", 0) or 0
+                            insert_num = getattr(data, "playlist_insert_num_entries", 0) or 0
+                            with self._event_lock:
+                                if entry_id in self._entry_ids or self._adopt_next:
+                                    if entry_id is not None:
+                                        self._entry_ids.add(entry_id)
+                                    self._adopt_next = False
+                                    if insert_id and insert_num > 0:
+                                        self._entry_ids.update(range(insert_id, insert_id + min(insert_num, 1024)))
+                            return
+                        if reason != 4:  # MPV_END_FILE_REASON_ERROR
+                            return
+                        message = mpv._mpv_error_string(data.error).decode('utf-8', errors='replace')
+                        with self._event_lock:
+                            if self._adopt_next and entry_id is not None:
+                                self._entry_ids.add(entry_id)
+                                self._adopt_next = False
+                            self._end_errors[entry_id] = message
+                            while len(self._end_errors) > 16:
+                                self._end_errors.pop(next(iter(self._end_errors)))
+                    except Exception:  # noqa: BLE001
+                        pass
+
+                with self._preroll_lock:
+                    if self._shutdown_requested:
+                        raise _InitAborted()
+                    mpv_obj.volume = self._volume
+                    mpv_obj.mute = self._muted
+                    self._mpv_mod = mpv
+                    self._mpv = mpv_obj
+                    self.available = True
+                    if self._filters:
+                        self._apply_filters()
+                # The window enables metering only while the visualization is visible.
+            except _InitAborted:
+                if mpv_obj is not None:
+                    try:
+                        mpv_obj.terminate()
+                    except Exception:  # noqa: BLE001
+                        pass
+                self._close_dll_handles()
+                self.available = False
+            except Exception as exc:  # noqa: BLE001 — any failure -> graceful degrade
+                self.error = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
+                with self._preroll_lock:
+                    self.available = False
+                    stale = self._mpv or mpv_obj
+                    self._mpv = None
+                if stale is not None:
+                    try:
+                        stale.terminate()
+                    except Exception:  # noqa: BLE001
+                        pass
+                self._close_dll_handles()
+            finally:
+                self._init_done.set()
+            return self.available
 
     def _notify_preroll_locked(self) -> None:
         self._preroll_wake.set()
@@ -278,6 +347,9 @@ class Player:
         if not valid_url(url, local=local):
             self.error = "Unsupported or invalid network stream URL"
             return False
+        init_done = getattr(self, "_init_done", None)
+        if init_done is not None and not init_done.is_set() and not getattr(self, "_shutdown_requested", False):
+            self.initialize()
         if not self.available:
             return False
         try:
@@ -439,6 +511,15 @@ class Player:
     def _set_filter(self, name: str, spec: str | None) -> None:
         """Add/replace (spec) or remove (None) a named entry in the audio-filter chain, then push it
         to mpv. Named so normalize, the EQ and the VU meter compose without stepping on each other."""
+        lock = getattr(self, "_preroll_lock", None)
+        if lock is not None:
+            with lock:
+                if spec:
+                    self._filters[name] = spec
+                else:
+                    self._filters.pop(name, None)
+                self._apply_filters()
+            return
         if spec:
             self._filters[name] = spec
         else:
@@ -538,16 +619,37 @@ class Player:
 
     def set_muted(self, on: bool) -> None:
         """Silence the sound without touching the volume, so un-muting returns to the same level."""
+        lock = getattr(self, "_preroll_lock", None)
+        if lock is not None:
+            with lock:
+                self._muted = bool(on)
+                if self.available and self._mpv is not None:
+                    try:
+                        self._mpv.mute = self._muted
+                    except Exception:  # noqa: BLE001
+                        pass
+            return
         self._muted = bool(on)
-        if self.available:
+        if self.available and self._mpv is not None:
             try:
                 self._mpv.mute = self._muted
             except Exception:  # noqa: BLE001
                 pass
 
     def set_volume(self, v: int) -> None:
-        self._volume = max(0, min(100, int(v)))
-        if self.available:
+        val = max(0, min(100, int(v)))
+        lock = getattr(self, "_preroll_lock", None)
+        if lock is not None:
+            with lock:
+                self._volume = val
+                if self.available and self._mpv is not None:
+                    try:
+                        self._mpv.volume = self._volume
+                    except Exception:  # noqa: BLE001
+                        pass
+            return
+        self._volume = val
+        if self.available and self._mpv is not None:
             try:
                 self._mpv.volume = self._volume
             except Exception:  # noqa: BLE001
@@ -599,6 +701,15 @@ class Player:
         return ""
 
     def shutdown(self) -> None:
+        self._shutdown_requested = True
+        init_lock = getattr(self, "_init_lock", None)
+        init_done = getattr(self, "_init_done", None)
+        if init_lock is not None:
+            with init_lock:
+                if init_done is not None:
+                    init_done.set()
+        elif init_done is not None:
+            init_done.set()
         with self._preroll_lock:
             self.available = False
             self._current = ""
@@ -620,9 +731,4 @@ class Player:
                 except Exception:  # noqa: BLE001
                     pass
         finally:
-            for handle in self._dll_handles:
-                try:
-                    handle.close()
-                except Exception:  # noqa: BLE001
-                    pass
-            self._dll_handles.clear()
+            self._close_dll_handles()

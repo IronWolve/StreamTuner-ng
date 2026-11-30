@@ -9,10 +9,21 @@ import time
 from .. import APP_ID, APP_NAME, asset_path
 from ..config import Config
 from ..player import Player
-from ..plugins.channels import discover_builtin_channels
 from ..plugins.channels.bookmarks import Bookmarks
 from ..plugins.channels.local import Local
 from ..plugins.host import PluginHost
+
+
+def _clear_ui_caches() -> None:
+    """Release cached Qt pixmaps/icons on quit without eagerly importing optional UI modules."""
+    for mod_name in ("streamtuner_ng.ui.wallpaper", "streamtuner_ng.ui.tray", "streamtuner_ng.ui.theme"):
+        mod = sys.modules.get(mod_name)
+        clear = getattr(mod, "clear_caches", None) if mod is not None else None
+        if callable(clear):
+            try:
+                clear()
+            except Exception:  # noqa: BLE001
+                pass
 
 
 def run_app() -> int:
@@ -51,24 +62,21 @@ def run_app() -> int:
         app.setEffectEnabled(Qt.UIEffect.UI_FadeMenu, False)
 
         started = time.monotonic()
-        config = Config()
+        config = Config(defer_cleanup=True)
         config.enable_async_writes()
         host = PluginHost(config)
         host.register(Bookmarks(config))
         host.register(Local(config))
 
-        player = Player()
+        # Defer libmpv DLL/engine initialization until right after the window paints.
+        player = Player(defer_init=True)
         # belt-and-braces: stop audio whenever the app is quitting, however it quits
         app.aboutToQuit.connect(player.stop)
         app.aboutToQuit.connect(player.shutdown)
 
         from . import theme as _theme_module
-        from . import tray as _tray_module
-        from . import wallpaper as _wallpaper_module
         from .theme import app_font, load_user_themes, palette, stylesheet
-        app.aboutToQuit.connect(_wallpaper_module.clear_caches)
-        app.aboutToQuit.connect(_tray_module.clear_caches)
-        app.aboutToQuit.connect(_theme_module.clear_caches)
+        app.aboutToQuit.connect(_clear_ui_caches)
 
         _theme_errors = load_user_themes(config)       # register any user themes/*.json before we apply one
         _mode = config.get("theme", "dark")
@@ -90,11 +98,8 @@ def run_app() -> int:
         set_io_threads(int(config.get("io_threads", 4)))   # apply the saved icon-fetch concurrency
 
         from .mainwindow import MainWindow
-        win = MainWindow(config, host, player)
+        win = MainWindow(config, host, player, defer_media_keys=True)
         win.destroyed.connect(app.quit)   # fallback if win is destroyed without running closeEvent
-
-        from .tray import build_tray
-        win._tray = build_tray(win, host, player)   # keep a ref so it isn't GC'd
 
         win.show()
         win._startup_timings = {"shell_seconds": time.monotonic() - started}
@@ -117,9 +122,13 @@ def run_app() -> int:
             app.aboutToQuit.connect(theme_note_timer.stop)
             theme_note_timer.start(3000)
 
-        from .worker import run_io
-        from ..desktopentry import integrate_appimage
+        from .worker import run_io, run_playback
+
         # An AppImage installs nothing by itself: give it a launcher entry and icon for this user (no-op elsewhere).
+        def _integrate_appimage():
+            from ..desktopentry import integrate_appimage
+            return integrate_appimage(config, asset_path("logo.png"))
+
         def _desktop_note(result):
             text = f"{type(result).__name__}: {result}" if isinstance(result, BaseException) else str(result)
             if text.startswith(("failed", "skipped")) or "removed" in text:
@@ -128,10 +137,9 @@ def run_app() -> int:
                         sys.stderr.write("desktop integration: " + text + "\n")     # visible from a terminal
                     except OSError:
                         pass
-        run_io(lambda: integrate_appimage(config, asset_path("logo.png")), _desktop_note, cancelled=boot_cancel)
-        run_io(win._song_history.ensure_loaded, lambda *_: None, cancelled=boot_cancel)   # read off UI thread
 
         def discover():
+            from ..plugins.channels import discover_builtin_channels
             classes, errors = discover_builtin_channels()
             staged = PluginHost(config)
             for cls in classes:
@@ -176,10 +184,25 @@ def run_app() -> int:
             elif not win.model.rowCount():
                 win._list_message(win._empty_message(win.current_channel, win.current_category))
             # Legacy icon conversion is optional maintenance after first paint.
-            from ..favicons import migrate_ico_to_png
-            run_io(lambda: migrate_ico_to_png(config), _after_icon_migration, cancelled=boot_cancel)
+            def _migrate_icons():
+                from ..favicons import migrate_ico_to_png
+                return migrate_ico_to_png(config)
+            run_io(_migrate_icons, _after_icon_migration, cancelled=boot_cancel)
 
-        QTimer.singleShot(0, lambda: run_io(discover, ready, cancelled=boot_cancel))
+        def _after_first_paint():
+            if win._closing or boot_cancel.is_set():
+                return
+            # Start heavy native/IO work on background threads first so they overlap with tray setup.
+            run_playback(player.initialize, win._on_player_ready, cancelled=boot_cancel)
+            run_io(discover, ready, cancelled=boot_cancel)
+            run_io(config.cleanup_stale_temp_files, lambda *_: None, cancelled=boot_cancel)
+            run_io(_integrate_appimage, _desktop_note, cancelled=boot_cancel)
+            run_io(win._song_history.ensure_loaded, lambda *_: None, cancelled=boot_cancel)
+            from .tray import build_tray
+            win._tray = build_tray(win, host, player)   # keep a ref so it isn't GC'd
+            win._setup_media_keys()
+
+        QTimer.singleShot(0, _after_first_paint)
         rc = app.exec()
         from . import worker as _worker_module
         _worker_module.drain_cache()

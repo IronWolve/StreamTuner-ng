@@ -72,7 +72,7 @@ class MainWindow(QMainWindow):
     _ICON_RETRY_BACKOFF_S = (2, 10, 60)  # capped backoff for transient icon fetch exceptions only
     _MAX_PAGES = 2048                    # hard cap against providers that ignore pagination offsets
 
-    def __init__(self, config, host, player):
+    def __init__(self, config, host, player, *, defer_media_keys: bool = False):
         super().__init__()
         self.config, self.host, self.player = config, host, player
         self.current_channel = ""
@@ -230,15 +230,30 @@ class MainWindow(QMainWindow):
         self._populate_channels()
         self._load_channel_favicons()
         self._restore_layout()           # restore saved window size + column layout
-        if not self.player.available:
+        if not self.player.available and not getattr(self.player, "initializing", False):
             why = self.player.error or "libmpv not found"
             self.statusBar().showMessage(f"No audio engine — {why}")
             self._stream_label.setToolTip(why)        # hover the ⚠ for the full reason
         self.player.set_normalize(self._normalize)   # apply the saved loudness-normalization setting
         self._setup_shortcuts()
         self._side_buttons = SideButtons(self, self._nav_go)   # mouse Back / Forward buttons
-        self._setup_media_keys()
+        if not defer_media_keys:
+            self._setup_media_keys()
         self._apply_appearance(self.config.get("theme", "dark"))   # apply wallpaper (if any) over the base theme
+
+    def _on_player_ready(self, *_a) -> None:
+        """Reflect the outcome of deferred background audio-engine initialization."""
+        if self._closing:
+            return
+        if not self.player.available:
+            why = self.player.error or "libmpv not found"
+            self.statusBar().showMessage(f"No audio engine — {why}")
+            self._stream_label.setToolTip(why)
+            self._set_stream_label("⚠ no audio engine")
+        else:
+            if self._stream_label_text == "⚠ no audio engine":
+                self._set_stream_label("")
+            self._stream_label.setToolTip("")
 
     # ---- construction ----
     def _build_toolbar(self) -> None:
@@ -890,12 +905,16 @@ class MainWindow(QMainWindow):
                 self._favicon_retry_timer.start(60_000)
 
     def _load_channel_favicons(self) -> None:
-        from ..favicons import ensure_favicon
         for ch in self.host.channels.values():
             if ch.test_only or not self.host.is_enabled(ch.id) or not getattr(ch, "homepage", "") or ch.id in self._favicons:
                 continue
             cid = ch.id
-            run_io(lambda c=ch: ensure_favicon(self.config, c),
+
+            def _fetch(c=ch):
+                from ..favicons import ensure_favicon
+                return ensure_favicon(self.config, c)
+
+            run_io(_fetch,
                    lambda path, cid=cid: self._on_favicon(cid, path, retried=False),
                    cancelled=self._icon_cancel)
 
@@ -903,13 +922,17 @@ class MainWindow(QMainWindow):
         if self._closing or self._icons_clearing or not self._favicon_retry_cids:
             return
         cids, self._favicon_retry_cids = set(self._favicon_retry_cids), set()
-        from ..favicons import ensure_favicon
         for cid in cids:
             ch = self.host.channels.get(cid)
             if (ch is None or ch.test_only or not self.host.is_enabled(cid)
                     or not getattr(ch, "homepage", "") or cid in self._favicons):
                 continue
-            run_io(lambda c=ch: ensure_favicon(self.config, c),
+
+            def _fetch(c=ch):
+                from ..favicons import ensure_favicon
+                return ensure_favicon(self.config, c)
+
+            run_io(_fetch,
                    lambda path, cid=cid: self._on_favicon(cid, path, retried=True),
                    cancelled=self._icon_cancel)
 
@@ -2334,12 +2357,32 @@ class MainWindow(QMainWindow):
         src = self._resolve_source(row)
         row.setdefault("_source", src)
         ch = self.host.channels.get(src)
-        if ch is not None and getattr(ch, "needs_resolve", False):
+        needs_resolve = ch is not None and getattr(ch, "needs_resolve", False)
+        player_warming = bool(getattr(self.player, "initializing", False))
+        if needs_resolve:
             self._np_state = ""
             self.np_label.setText(f"Resolving {row['title']}…")
             self._refresh_tray_menu()
-            run_playback(lambda: self.host.call(src, "resolve_url", row, cancel_event=cancel, playback=True),
+
+            def _resolve_and_warm():
+                res = self.host.call(src, "resolve_url", row, cancel_event=cancel, playback=True)
+                if getattr(self.player, "initializing", False) and not cancel.is_set():
+                    self.player.initialize()
+                return res
+
+            run_playback(_resolve_and_warm,
                          lambda res: self._start_playback(row, res, generation), cancelled=cancel)
+        elif player_warming:
+            self._np_state = ""
+            self.np_label.setText(f"Connecting {row['title']}…")
+            self._refresh_tray_menu()
+
+            def _warm_only():
+                self.player.initialize()
+                return None
+
+            run_playback(_warm_only,
+                         lambda _res: self._start_playback(row, None, generation), cancelled=cancel)
         else:
             self._start_playback(row, None, generation)
 
@@ -3407,7 +3450,9 @@ class MainWindow(QMainWindow):
                     self._play_steady_at = 0.0
             else:
                 self._play_steady_at = 0.0
-                self._set_stream_label("" if self.player.available else "⚠ no audio engine")
+                self._set_stream_label(
+                    "" if (self.player.available or getattr(self.player, "initializing", False)) else "⚠ no audio engine"
+                )
                 if (not self._pending_play and self.btn_play.isChecked() and self._playing_row
                         and time.monotonic() - self._play_started_at > 1):
                     failure = getattr(self.player, 'playback_error', '')

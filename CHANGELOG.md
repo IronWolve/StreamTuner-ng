@@ -9,6 +9,7 @@ Changes to StreamTuner-NG, newest first. Dated releases use Pacific time.
 - Show public AudioAddict stream addresses in station views.
 - Renamed bundled themes and palettes, including Deep Plum, Polar Slate, Midnight Violet, and Warm Charcoal.
 - Fixed tray-resident sessions exiting or becoming unresponsive after dialogs close, routed global media hotkeys through a dedicated receiver, and kept tray tooltips and playback state in sync across station switches and window hides.
+- Sped up application startup by initializing the audio engine in the background after the window opens, skipping network/HTTP imports for local lists, and deferring tray, hotkey, and stale-file setup until after first paint.
 - Accelerated sorting, filtering, column fitting, and type-ahead on large station lists, lowered spectrogram and level-meter idle work, and deferred Options font enumeration until the Themes tab is opened.
 - Improved playback reliability with automatic reconnects on resolved streams, synchronized pre-roll teardown, non-UTF-8 track title decoding, and better isolation between active searches, reloads, and background refreshes.
 - Hardened settings, favorites, song history, cache, and theme storage against clobbering unreadable or symlinked files, reused TLS state across requests, and fixed paging, failover, and parser edge cases across directory providers.

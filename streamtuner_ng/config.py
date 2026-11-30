@@ -114,7 +114,8 @@ class Config:
     def __init__(self, base: Path | None = None, *, store_max_bytes: int = MAX_STORE_BYTES,
                  cache_max_bytes: int = MAX_CACHE_BYTES,
                  cache_disk_max_bytes: int = MAX_CACHE_DISK_BYTES,
-                 cache_max_files: int = MAX_CACHE_FILES):
+                 cache_max_files: int = MAX_CACHE_FILES,
+                 defer_cleanup: bool = False):
         self.dir = Path(base or _base_dir()).resolve()
         self._write_lock = threading.RLock()
         self._icon_lock = threading.RLock()
@@ -141,7 +142,8 @@ class Config:
             d.mkdir(parents=True, exist_ok=True, mode=0o700)
         # keep favicon/cache dirs out of backups, like st2 did
         (self.icon_dir / ".nobackup").touch(exist_ok=True)
-        self._remove_stale_temp_files()
+        if not defer_cleanup:
+            self._remove_stale_temp_files()
         loaded = self.load("settings")
         self.settings: dict[str, Any] = loaded if isinstance(loaded, dict) else {}
         if isinstance(loaded, dict):
@@ -363,6 +365,10 @@ class Config:
                 self._failed_writes[failed_name] = message
 
     STALE_TEMP_SECONDS = 600
+
+    def cleanup_stale_temp_files(self) -> None:
+        """Remove abandoned ``tmp*.tmp`` files older than ``STALE_TEMP_SECONDS`` (safe to run off the UI thread)."""
+        self._remove_stale_temp_files()
 
     def _remove_stale_temp_files(self) -> None:
         """A save cut short (killed app, power loss) leaves its half-written ``tmp*.tmp`` file behind, and big
